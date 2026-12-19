@@ -7,10 +7,10 @@ priv enum Node[K, V] {
 }
 
 ///|
-pub struct OrdMap[K, V] {
-  priv cmp : (K, K) -> Int32
-  priv mut root : Node[K, V]
-  priv mut size : Int32
+struct OrdMap[K, V] {
+  cmp : (K, K) -> Int32
+  mut root : Node[K, V]
+  mut size : Int32
 }
 
 ///|

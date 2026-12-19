@@ -1,9 +1,9 @@
 ///|
 /// An ordered map stored as a list of sorted chunks. Lookups are binary
 /// searches over arrays, and scans run in either direction with early exit.
-pub struct SortedChunks[K, V] {
-  priv chunks : Array[Array[(K, V)]]
-  priv mut size : Int32
+struct SortedChunks[K, V] {
+  chunks : Array[Array[(K, V)]]
+  mut size : Int32
 }
 
 ///|
