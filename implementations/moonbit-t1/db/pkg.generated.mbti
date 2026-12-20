@@ -32,10 +32,10 @@ pub(all) enum Affinity {
 }
 
 type Database
+pub fn Database::Database() -> Self
 pub fn Database::execute(Self, String) -> Array[Array[Value]] raise SqlError
 pub fn Database::image_to_save(Self, Bool) -> Bytes?
 pub fn Database::load_file(Self, Bytes) -> Unit raise SqlError
-pub fn Database::new() -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) enum TokKind {

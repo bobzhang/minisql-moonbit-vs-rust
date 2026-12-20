@@ -243,12 +243,12 @@ pub(all) struct Database {
   mut in_dml : Bool
   // private fields
 }
+pub fn Database::Database() -> Self
 pub fn Database::execute(Self, String) -> QueryResult raise SqlError
 pub fn Database::file_image(Self, Bytes?) -> Bytes
 pub fn Database::find_table(Self, String) -> Table?
 pub fn Database::get_table(Self, String) -> Table raise SqlError
 pub fn Database::load_file(Self, Bytes) -> Unit raise SqlError
-pub fn Database::new() -> Self
 pub fn Database::rollback_open_txn(Self) -> Unit
 pub fn Database::state_fingerprint(Self) -> String
 
@@ -412,8 +412,8 @@ pub(all) struct Scope {
   parent : Scope?
   corr : @ref.Ref[Bool]
 }
+pub fn Scope::Scope(Array[ScopeTable], Int32, parent? : Self, corr? : @ref.Ref[Bool]) -> Self
 pub fn Scope::empty() -> Self
-pub fn Scope::new(Array[ScopeTable], Int32, parent? : Self, corr? : @ref.Ref[Bool]) -> Self
 
 pub(all) struct ScopeTable {
   name : String
@@ -454,16 +454,14 @@ pub(all) struct SimpleSelect {
   windows : Array[(String, WindowSpec)]
 }
 
-pub struct SortedChunks[K, V] {
-  // private fields
-}
+type SortedChunks[K, V]
+pub fn[K, V] SortedChunks::SortedChunks() -> Self[K, V]
 pub fn[K : Compare, V] SortedChunks::contains(Self[K, V], K) -> Bool
 pub fn[K : Compare, V] SortedChunks::get(Self[K, V], K) -> V?
 pub fn[K, V] SortedChunks::is_empty(Self[K, V]) -> Bool
 pub fn[K, V] SortedChunks::iter2(Self[K, V]) -> Iter2[K, V]
 pub fn[K, V] SortedChunks::length(Self[K, V]) -> Int32
 pub fn[K, V] SortedChunks::max_key(Self[K, V]) -> K?
-pub fn[K, V] SortedChunks::new() -> Self[K, V]
 pub fn[K : Compare, V] SortedChunks::remove(Self[K, V], K) -> Unit
 pub fn[K : Compare, V] SortedChunks::scan(Self[K, V], K?, K?, Bool, (K, V) -> Bool raise?) -> Unit raise?
 pub fn[K : Compare, V] SortedChunks::set(Self[K, V], K, V) -> Unit
