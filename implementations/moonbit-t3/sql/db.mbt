@@ -82,7 +82,7 @@ pub(all) struct Database {
 }
 
 ///|
-pub fn Database::new() -> Database {
+pub fn Database::Database() -> Database {
   {
     tables: Map([]),
     views: Map([]),
@@ -537,7 +537,7 @@ fn auto_index(
     descs,
     keys: cols.map(i => BCol(i, columns[i].affinity, columns[i].coll)),
     pred: None,
-    tree: SortedChunks::new(),
+    tree: SortedChunks(),
     seq: 0,
     sql: None,
   }
@@ -665,8 +665,8 @@ fn Database::build_table(
   let indexes = uniques.copy()
   // SQLite checks unique indexes in reverse order of creation.
   uniques.rev_in_place()
-  let st = ScopeTable::new(ct.name, columns, 0, columns.length())
-  let scope = Scope::new([st], columns.length() + 1)
+  let st = ScopeTable(ct.name, columns, 0, columns.length())
+  let scope = Scope([st], columns.length() + 1)
   let checks = []
   for cd in ct.columns {
     for e in cd.checks {
@@ -694,7 +694,7 @@ fn Database::build_table(
     name: ct.name,
     columns,
     def: ct,
-    rows: SortedChunks::new(),
+    rows: SortedChunks(),
     max_rowid: 0L,
     max_dirty: false,
     ipk,

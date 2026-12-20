@@ -20,7 +20,7 @@ priv struct DateTime {
 }
 
 ///|
-fn DateTime::new() -> DateTime {
+fn DateTime::DateTime() -> DateTime {
   {
     ijd: 0L,
     y: 0,
@@ -47,7 +47,7 @@ fn DateTime::copy(self : DateTime) -> DateTime {
 
 ///|
 fn DateTime::set_error(self : DateTime) -> Unit {
-  let z = DateTime::new()
+  let z = DateTime()
   self.ijd = z.ijd
   self.y = 0
   self.mo = 0
@@ -615,7 +615,7 @@ fn DateTime::apply_offset(self : DateTime, z : String) -> Bool {
     if !is_digit_cu(z[p2]) {
       p2 += 1
     }
-    let tx = DateTime::new()
+    let tx = DateTime()
     if tx.parse_hms(z, p2) {
       return true
     }
@@ -685,7 +685,7 @@ fn DateTime::apply_offset(self : DateTime, z : String) -> Bool {
 ///|
 /// Interprets a time value and modifiers (SQLite's isDate). None if invalid.
 fn date_from_args(args : ArrayView[Value]) -> DateTime? {
-  let p = DateTime::new()
+  let p = DateTime()
   if args.length() == 0 {
     return None
   }

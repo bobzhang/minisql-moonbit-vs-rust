@@ -7,7 +7,7 @@ priv struct Pager {
 }
 
 ///|
-fn Pager::new(data : Bytes) -> Pager raise SqlError {
+fn Pager::Pager(data : Bytes) -> Pager raise SqlError {
   if data.length() < 100 || data[0:16] != b"SQLite format 3\x00"[:] {
     raise err("file is not a database")
   }
@@ -233,7 +233,7 @@ pub fn Database::load_file(
   if data.length() == 0 {
     return
   }
-  let pager = Pager::new(data)
+  let pager = Pager(data)
   if data[56:60] != b"\x00\x00\x00\x00"[:] &&
     data[56:60] != b"\x00\x00\x00\x01"[:] {
     raise err("unsupported text encoding")

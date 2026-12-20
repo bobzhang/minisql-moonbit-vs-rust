@@ -340,7 +340,7 @@ fn Database::compile_cte_body(
       let seen : Set[String] = Set([])
       let fifo : Array[Array[Value]] = []
       let mut head = 0
-      let heap = RowHeap::new(terms, ocolls)
+      let heap = RowHeap(terms, ocolls)
       let push = (row : Array[Value]) => {
         if distinct && !seen.insert_and_check(row_key(row, dcolls)) {
           return
@@ -405,7 +405,7 @@ priv struct RowHeap {
 }
 
 ///|
-fn RowHeap::new(terms : Array[OrderTerm], colls : Array[Coll]) -> RowHeap {
+fn RowHeap::RowHeap(terms : Array[OrderTerm], colls : Array[Coll]) -> RowHeap {
   { terms, colls, items: [], seq: 0, }
 }
 

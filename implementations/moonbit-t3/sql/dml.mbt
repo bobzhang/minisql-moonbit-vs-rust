@@ -10,7 +10,7 @@ fn table_scope_entry(
   offset : Int32,
   qualified_only~ : Bool = false,
 ) -> ScopeTable {
-  ScopeTable::new(
+  ScopeTable(
     name,
     t.columns,
     offset,
@@ -21,7 +21,7 @@ fn table_scope_entry(
 
 ///|
 fn table_scope(t : Table, name : String) -> Scope {
-  Scope::new([table_scope_entry(t, name, 0)], t.columns.length() + 1)
+  Scope([table_scope_entry(t, name, 0)], t.columns.length() + 1)
 }
 
 ///|
@@ -365,7 +365,7 @@ fn Database::exec_insert(
   }
   let name = ins.table_alias.unwrap_or(t.name)
   let scope = table_scope(t, name)
-  let up_scope = Scope::new(
+  let up_scope = Scope(
     [
       table_scope_entry(t, name, 0),
       table_scope_entry(t, "excluded", ncols + 1, qualified_only=true),

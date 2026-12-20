@@ -1,6 +1,6 @@
 ///|
 test "failed view expansion restores the active view set" {
-  let db = Database::new()
+  let db = Database()
   ignore(db.execute("CREATE VIEW v AS SELECT * FROM missing"))
   let message = try {
     ignore(db.execute("WITH c AS (SELECT 7 AS x) SELECT * FROM v, c"))
@@ -22,7 +22,7 @@ test "failed view expansion restores the active view set" {
 
 ///|
 test "window FILTER still binds and rejects unknown columns" {
-  let db = Database::new()
+  let db = Database()
   ignore(db.execute("CREATE TABLE t(x INTEGER)"))
   ignore(db.execute("INSERT INTO t VALUES (1), (2)"))
   let message = try {

@@ -1,7 +1,7 @@
 ///|
 fn main {
   let input = @io.read_stdin()
-  let db = @sql.Database::new()
+  let db = @sql.Database()
   let args = @io.args()
   let mut old : Bytes? = None
   let mut writable = false

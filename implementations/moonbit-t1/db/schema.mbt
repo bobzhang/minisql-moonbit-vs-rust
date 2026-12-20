@@ -473,7 +473,7 @@ struct Database {
 }
 
 ///|
-pub fn Database::new() -> Database {
+pub fn Database::Database() -> Database {
   {
     tables: Map([]),
     views: Map([]),

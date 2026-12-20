@@ -156,7 +156,7 @@ fn next_version() -> Int32 {
 }
 
 ///|
-pub fn Database::new() -> Database {
+pub fn Database::Database() -> Database {
   {
     tables: Map([]),
     views: Map([]),
@@ -210,7 +210,7 @@ fn int64_cmp(a : Int64, b : Int64) -> Int32 {
 
 ///|
 fn new_rows() -> OrdMap[Int64, Array[Value]] {
-  OrdMap::new(int64_cmp)
+  OrdMap(int64_cmp)
 }
 
 // ---------------------------------------------------------------------------

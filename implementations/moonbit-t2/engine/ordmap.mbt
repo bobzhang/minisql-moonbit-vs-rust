@@ -14,7 +14,7 @@ struct OrdMap[K, V] {
 }
 
 ///|
-pub fn[K, V] OrdMap::new(cmp : (K, K) -> Int32) -> OrdMap[K, V] {
+pub fn[K, V] OrdMap::OrdMap(cmp : (K, K) -> Int32) -> OrdMap[K, V] {
   { cmp, root: Leaf, size: 0, }
 }
 

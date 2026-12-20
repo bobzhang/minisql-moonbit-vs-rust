@@ -10,7 +10,7 @@ struct SortedChunks[K, V] {
 let chunk_limit : Int32 = 1024
 
 ///|
-pub fn[K, V] SortedChunks::new() -> SortedChunks[K, V] {
+pub fn[K, V] SortedChunks::SortedChunks() -> SortedChunks[K, V] {
   { chunks: [], size: 0, }
 }
 
