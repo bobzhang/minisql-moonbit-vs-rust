@@ -230,13 +230,13 @@ pub(all) struct Database {
   mut load_failed : Bool
   // private fields
 }
+pub fn Database::Database() -> Self
 pub fn Database::execute(Self, Stmt) -> Array[Array[Value]] raise SqlError
 pub fn Database::execute_atomic(Self, Stmt) -> Array[Array[Value]] raise SqlError
 pub fn Database::find_table(Self, String) -> Table?
 pub fn Database::find_view(Self, String) -> View?
 pub fn Database::finish_file(Self, String, Bool) -> Unit
 pub fn Database::load_file(Self, Bytes) -> Unit raise SqlError
-pub fn Database::new() -> Self
 pub fn Database::to_file_bytes(Self) -> Bytes
 
 pub(all) struct Delete {
@@ -361,9 +361,8 @@ pub(all) enum JoinKind {
   JFull
 }
 
-pub struct OrdMap[K, V] {
-  // private fields
-}
+type OrdMap[K, V]
+pub fn[K, V] OrdMap::OrdMap((K, K) -> Int32) -> Self[K, V]
 pub fn[K, V] OrdMap::clear(Self[K, V]) -> Unit
 pub fn[K, V] OrdMap::contains(Self[K, V], K) -> Bool
 pub fn[K, V] OrdMap::copy(Self[K, V]) -> Self[K, V]
@@ -377,7 +376,6 @@ pub fn[K, V] OrdMap::get(Self[K, V], K) -> V?
 pub fn[K, V] OrdMap::length(Self[K, V]) -> Int32
 pub fn[K, V] OrdMap::max(Self[K, V]) -> (K, V)?
 pub fn[K, V] OrdMap::min(Self[K, V]) -> (K, V)?
-pub fn[K, V] OrdMap::new((K, K) -> Int32) -> Self[K, V]
 pub fn[K, V] OrdMap::remove(Self[K, V], K) -> Unit
 pub fn[K, V] OrdMap::set(Self[K, V], K, V) -> Unit
 pub fn[K, V] OrdMap::to_array(Self[K, V]) -> Array[(K, V)]
