@@ -239,7 +239,7 @@ priv struct AggState {
 }
 
 ///|
-fn AggState::new() -> AggState {
+fn AggState::AggState() -> AggState {
   {
     count: 0L,
     isum: 0L,
@@ -571,16 +571,10 @@ fn Database::compile_aggregate(
   }
   let specs = aggs.map(fc => self.bind_aggregate(scope, fc))
   let agg_cols = aggs.mapi((k, _) => simple_column(k.to_string()))
-  let ascope = Scope::new(
+  let ascope = Scope(
     [
       ..scope.tables,
-      ScopeTable::new(
-        agg_table_name,
-        agg_cols,
-        scope.width,
-        -1,
-        qualified_only=true,
-      ),
+      ScopeTable(agg_table_name, agg_cols, scope.width, -1, qualified_only=true),
     ],
     scope.width,
     parent?=scope.parent,
@@ -603,7 +597,7 @@ fn Database::compile_aggregate(
     let groups : Array[Group] = []
     let index : Map[String, Int32] = Map([])
     let new_group = (keys : Array[Value], bare : Array[Value]) => {
-      groups.push({ keys, states: specs.map(_ => AggState::new()), bare, })
+      groups.push({ keys, states: specs.map(_ => AggState()), bare, })
       groups.length() - 1
     }
     for row in produce() {

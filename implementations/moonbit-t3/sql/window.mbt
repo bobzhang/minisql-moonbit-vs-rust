@@ -663,7 +663,7 @@ fn window_partition(
         let invertible = spec.kind is ("count" | "sum" | "total" | "avg")
         if has_exclude || (!invertible && !(g.start is WUnbounded)) {
           for j in 0..<m {
-            let st = AggState::new()
+            let st = AggState()
             for p in los[j]..<his[j] {
               if pass[p] && (!has_exclude || !excluded(j, p)) {
                 agg_step(spec, st, vals[p]) |> ignore
@@ -672,7 +672,7 @@ fn window_partition(
             res[j] = agg_finalize(spec, st)
           }
         } else {
-          let st = AggState::new()
+          let st = AggState()
           let mut clo = 0
           let mut chi = 0
           for j in 0..<m {

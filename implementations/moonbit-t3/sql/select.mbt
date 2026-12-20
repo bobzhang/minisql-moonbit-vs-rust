@@ -17,7 +17,7 @@ pub(all) struct ScopeTable {
 }
 
 ///|
-fn ScopeTable::new(
+fn ScopeTable::ScopeTable(
   name : String,
   columns : Array[TableColumn],
   offset : Int32,
@@ -71,7 +71,7 @@ pub(all) struct Scope {
 }
 
 ///|
-pub fn Scope::new(
+pub fn Scope::Scope(
   tables : Array[ScopeTable],
   width : Int32,
   parent? : Scope,
@@ -90,7 +90,7 @@ pub fn Scope::new(
 
 ///|
 pub fn Scope::empty() -> Scope {
-  Scope::new([], 0)
+  Scope([], 0)
 }
 
 ///|
@@ -838,7 +838,7 @@ fn Database::compile_from(
       )
       let tables = [..ls.tables, ..rs.tables]
       let width = ls.width + rs.width
-      let scope = Scope::new(tables, offset + width, parent?=outer, corr~)
+      let scope = Scope(tables, offset + width, parent?=outer, corr~)
       if natural && (on is Some(_) || using_cols is Some(_)) {
         raise err("a NATURAL join may not have an ON or USING clause")
       }
@@ -1140,7 +1140,7 @@ fn subquery_source(
       coll=c.colls[i].unwrap_or(CBinary),
     )
   })
-  let entry = ScopeTable::new(table_alias, columns, offset, -1)
+  let entry = ScopeTable(table_alias, columns, offset, -1)
   let filters = []
   let width = columns.length()
   // Rows of an uncorrelated subquery are reused while no table changes,
@@ -1296,7 +1296,7 @@ fn Database::compile_source(
 ) -> (Scope, () -> Array[Array[Value]] raise SqlError) raise SqlError {
   match from {
     None => {
-      let scope = Scope::new([], 0, parent?=outer, corr~)
+      let scope = Scope([], 0, parent?=outer, corr~)
       let w = where_.map(x => bind_expr(self, scope, x))
       (
         scope,
@@ -1316,7 +1316,7 @@ fn Database::compile_source(
           self.compile_from(item, 0, outer, corr, chain, deferred, order_ctx?)
         _ => self.compile_from(item, 0, outer, corr, chain, deferred)
       }
-      let scope = Scope::new(src.tables, src.width, parent?=outer, corr~)
+      let scope = Scope(src.tables, src.width, parent?=outer, corr~)
       let rest = []
       let terms = []
       for e in deferred {
@@ -1613,7 +1613,7 @@ fn Database::compile_core(
 ) -> Compiled raise SqlError {
   match core {
     Values(rows) => {
-      let scope = Scope::new([], 0, parent?=outer, corr~)
+      let scope = Scope([], 0, parent?=outer, corr~)
       let bound = rows.map(r => r.map(e => bind_expr(self, scope, e)))
       let ncols = if rows.length() > 0 { rows[0].length() } else { 0 }
       let names = Array::makei(ncols, i => "column" + (i + 1).to_string())

@@ -326,7 +326,7 @@ priv struct WinAgg {
 }
 
 ///|
-fn WinAgg::new(name : String, coll : String) -> WinAgg {
+fn WinAgg::WinAgg(name : String, coll : String) -> WinAgg {
   {
     name,
     coll,
@@ -959,7 +959,7 @@ fn compute_partition(
           }
         }
         if w.frame.exclude is ExNoOthers {
-          let acc = WinAgg::new(w.name, w.coll)
+          let acc = WinAgg(w.name, w.coll)
           let mut cs = 0
           let mut ce = -1
           for p in 0..<n {
@@ -982,7 +982,7 @@ fn compute_partition(
         } else {
           for p in 0..<n {
             let (fs, fe) = frame_bounds(w, key, pokeys, peers, p, n)
-            let acc = WinAgg::new(w.name, w.coll)
+            let acc = WinAgg(w.name, w.coll)
             for q in frame_positions(w, peers, p, fs, fe) {
               acc.add(pv, q)
             }

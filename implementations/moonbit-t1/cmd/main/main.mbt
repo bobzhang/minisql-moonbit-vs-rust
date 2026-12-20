@@ -1,7 +1,7 @@
 ///|
 fn main {
   let input = @io.read_stdin()
-  let db = @db.Database::new()
+  let db = @db.Database()
   let args = @io.args()
   let mut prefix = ""
   let mut existed = false

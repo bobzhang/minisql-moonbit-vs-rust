@@ -21,7 +21,7 @@ priv struct DateTime {
 }
 
 ///|
-fn DateTime::new() -> DateTime {
+fn DateTime::DateTime() -> DateTime {
   {
     ijd: 0L,
     y: 0,
@@ -623,7 +623,7 @@ fn parse_modifier(z : String, p : DateTime, idx : Int32) -> Bool {
     if !is_c_digit(zc(z, start)) {
       start += 1
     }
-    let tx = DateTime::new()
+    let tx = DateTime()
     if parse_hhmmss(z, start, tx) {
       return true
     }
@@ -688,7 +688,7 @@ fn parse_modifier(z : String, p : DateTime, idx : Int32) -> Bool {
 ///|
 /// Interprets a time value and modifiers; None if invalid.
 fn is_date(args : ArrayView[Value]) -> DateTime? {
-  let p = DateTime::new()
+  let p = DateTime()
   if args.length() == 0 {
     p.set_now()
     return Some(p)

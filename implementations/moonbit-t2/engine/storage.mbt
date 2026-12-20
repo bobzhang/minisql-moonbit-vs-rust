@@ -285,7 +285,7 @@ fn build_index(
     affs,
     where_,
     rootpage: 0,
-    entries: OrdMap::new(index_cmp(colls, descs)),
+    entries: OrdMap(index_cmp(colls, descs)),
   }
 }
 

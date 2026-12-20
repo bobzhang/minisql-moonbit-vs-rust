@@ -1,6 +1,6 @@
 ///|
 test "ABORT restores the statement and keeps the transaction open" {
-  let db = Database::new()
+  let db = Database()
   let total_before = conn.total_changes
   assert_eq(
     run_script(
@@ -26,7 +26,7 @@ test "ABORT restores the statement and keeps the transaction open" {
 
 ///|
 test "FAIL preserves earlier rows and counts only completed changes" {
-  let db = Database::new()
+  let db = Database()
   let total_before = conn.total_changes
   assert_eq(
     run_script(
@@ -51,7 +51,7 @@ test "FAIL preserves earlier rows and counts only completed changes" {
 
 ///|
 test "ROLLBACK restores the transaction and permits a new transaction" {
-  let db = Database::new()
+  let db = Database()
   let total_before = conn.total_changes
   assert_eq(
     run_script(
@@ -78,7 +78,7 @@ test "ROLLBACK restores the transaction and permits a new transaction" {
 
 ///|
 test "failed unique index creation restores schema" {
-  let db = Database::new()
+  let db = Database()
   assert_eq(
     run_script(db, "CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1), (1);"),
     "",
@@ -97,7 +97,7 @@ test "failed unique index creation restores schema" {
 
 ///|
 test "failed CTE queries and DML restore the CTE stack" {
-  let db = Database::new()
+  let db = Database()
   assert_eq(
     run_script(db, "WITH c AS (SELECT * FROM missing) SELECT * FROM c;"),
     "Error: no such table: main.missing\n",
@@ -120,7 +120,7 @@ test "failed CTE queries and DML restore the CTE stack" {
 
 ///|
 test "failed view expansion restores view and CTE stacks" {
-  let db = Database::new()
+  let db = Database()
   assert_eq(
     run_script(
       db, "CREATE VIEW v AS SELECT * FROM missing; WITH c AS (SELECT 7 AS x) SELECT * FROM v, c;",
@@ -139,7 +139,7 @@ test "failed view expansion restores view and CTE stacks" {
 
 ///|
 test "failed correlated subquery restores outer rows" {
-  let db = Database::new()
+  let db = Database()
   assert_eq(
     run_script(
       db, "CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (-9223372036854775808); SELECT (SELECT abs(t.x)) FROM t;",

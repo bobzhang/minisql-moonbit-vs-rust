@@ -140,7 +140,7 @@ fn Database::build_index(
     descs: cols.map(c => c.desc),
     keys,
     pred,
-    tree: SortedChunks::new(),
+    tree: SortedChunks(),
     seq: 0,
     sql,
   }
@@ -429,7 +429,7 @@ fn virtual_table(
     coll: CBinary,
     def: cd,
   })
-  let rows = SortedChunks::new()
+  let rows = SortedChunks()
   for i, r in data {
     rows.set(i.to_int64() + 1L, r)
   }

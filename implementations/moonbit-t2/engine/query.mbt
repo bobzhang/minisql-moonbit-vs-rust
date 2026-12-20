@@ -10,7 +10,7 @@ let cur_db_ref : Ref[Database?] = { val: None, }
 fn cur_db() -> Database {
   match cur_db_ref.val {
     Some(db) => db
-    None => Database::new()
+    None => Database()
   }
 }
 
