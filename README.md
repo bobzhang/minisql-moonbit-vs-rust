@@ -31,7 +31,7 @@ lot of real work, and the per-milestone data shows whether that cost fades.
 | Starting projects with an identical I/O module | `harness/templates/{rust,moonbit}` |
 | Language primers (same four sections each) | `harness/primers/{RUST,MOONBIT}.md` |
 | Agent instructions and prompts | `harness/prompts/` |
-| Orchestrator, metrics, token counter, report | `harness/experiment.py`, `metrics.py`, `count_tokens.py`, `report.py` |
+| Orchestrator, metrics, token counter, report | `harness/experiment.py`, `metrics.py`, `count_tokens.py`, `report.mbtx` |
 
 **Project: minisql.** A CLI that reads SQL from stdin and prints results, with
 SQLite 3.53 as the behavioral reference. Nine milestones (SPEC §4): core
@@ -147,7 +147,7 @@ python3 tests/gen_expected.py --check               # expected outputs are curre
 python3 harness/experiment.py batch --arms rust,moonbit --trials 1 --upto 1   # smoke test: milestone 1
 python3 harness/experiment.py batch --arms rust,moonbit --trials 1-3 --parallel 2
 python3 harness/experiment.py status
-python3 harness/report.py                           # writes results/
+moon run harness/report.mbtx                        # writes results/
 ```
 
 Runs are resumable: rerunning `batch` continues each trial from its last

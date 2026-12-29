@@ -1,0 +1,396 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// List API-discovery actions: `moon ide doc`, `moon ide outline/peek-def/find-references`,
+/// `moon explain`, reading ~/.moon/lib/core, scratch experiment projects; Rust equivalents
+/// (rustc --explain, ~/.rustup sources, scratch rustc/cargo projects).
+/// Writes analysis/api_discovery.json.
+///
+/// Usage: moon run analysis/scripts/api_discovery.mbtx -- [--analysis-dir DIR]
+fn is_space(c : Char) -> Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+///|
+fn is_word_char(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+  (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') ||
+  c == '_'
+}
+
+///|
+fn j_str(m : Map[String, Json], k : String) -> String {
+  match m.get(k) {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+fn j_int(m : Map[String, Json], k : String) -> Int32 {
+  match m.get(k) {
+    Some(Number(n, ..)) => n.to_int()
+    _ => 0
+  }
+}
+
+///|
+fn head_chars(s : String, limit : Int32) -> String {
+  let chars = s.to_array()
+  if chars.length() <= limit {
+    s
+  } else {
+    String::from_array(chars[0:limit])
+  }
+}
+
+///|
+fn tail_chars(s : String, limit : Int32) -> String {
+  let chars = s.to_array()
+  if chars.length() <= limit {
+    s
+  } else {
+    String::from_array(chars[chars.length() - limit:])
+  }
+}
+
+///|
+fn match_lit(chars : Array[Char], pos : Int32, lit : String) -> Int32? {
+  let w = lit.to_array()
+  if pos + w.length() > chars.length() {
+    return None
+  }
+  for k = 0; k < w.length(); k = k + 1 {
+    if chars[pos + k] != w[k] {
+      return None
+    }
+  }
+  Some(pos + w.length())
+}
+
+///|
+/// Find all queries after `moon ide doc\s+("[^"]*"|'[^']*'|\S+)`
+fn find_ide_doc(cmd : String) -> Array[String] {
+  let chars = cmd.to_array()
+  let n = chars.length()
+  let out : Array[String] = []
+  let mut i = 0
+  while i < n {
+    match match_lit(chars, i, "moon ide doc") {
+      Some(end) => {
+        let mut j = end
+        while j < n && is_space(chars[j]) {
+          j += 1
+        }
+        if j > end && j < n {
+          if chars[j] == '"' || chars[j] == '\'' {
+            let q = chars[j]
+            let start = j + 1
+            let mut k = start
+            while k < n && chars[k] != q {
+              k += 1
+            }
+            if k < n {
+              out.push(String::from_array(chars[start:k]))
+              i = k + 1
+              continue
+            }
+          }
+          let start = j
+          let mut k = start
+          while k < n && !is_space(chars[k]) {
+            k += 1
+          }
+          if k > start {
+            let raw = String::from_array(chars[start:k])
+            out.push(raw.trim(chars="\"'").to_owned())
+            i = k
+            continue
+          }
+        }
+        i = end
+      }
+      None => i += 1
+    }
+  }
+  out
+}
+
+///|
+/// Find all `moon ide (outline|peek-def|find-references|hover|goto)\b`
+fn find_ide_subcmds(cmd : String) -> Array[String] {
+  let chars = cmd.to_array()
+  let n = chars.length()
+  let subs = ["outline", "peek-def", "find-references", "hover", "goto"]
+  let out : Array[String] = []
+  let mut i = 0
+  while i < n {
+    match match_lit(chars, i, "moon ide ") {
+      Some(end) => {
+        let mut matched = false
+        for s in subs {
+          match match_lit(chars, end, s) {
+            Some(end2) if end2 >= n || !is_word_char(chars[end2]) => {
+              out.push(s)
+              i = end2
+              matched = true
+              break
+            }
+            _ => ()
+          }
+        }
+        if !matched {
+          i = end
+        }
+      }
+      None => i += 1
+    }
+  }
+  out
+}
+
+///|
+/// Match `(~|/Users/\w+)/\.moon/lib/core/?(\S*)`
+fn find_read_core_source(cmd : String) -> String? {
+  let chars = cmd.to_array()
+  let n = chars.length()
+  let mut has_prefix_match = false
+  for i = 0; i < n; i = i + 1 {
+    if chars[i] == '~' {
+      if match_lit(chars, i + 1, "/.moon/lib/core") is Some(_) {
+        has_prefix_match = true
+        break
+      }
+    } else if match_lit(chars, i, "/Users/") is Some(j0) {
+      let mut j = j0
+      let ustart = j
+      while j < n && is_word_char(chars[j]) {
+        j += 1
+      }
+      if j > ustart && match_lit(chars, j, "/.moon/lib/core") is Some(_) {
+        has_prefix_match = true
+        break
+      }
+    }
+  }
+  if !has_prefix_match {
+    return None
+  }
+  // Extract first `.moon/lib/core/?(\S*)`
+  for i = 0; i < n; i = i + 1 {
+    match match_lit(chars, i, ".moon/lib/core") {
+      Some(j0) => {
+        let mut j = j0
+        if j < n && chars[j] == '/' {
+          j += 1
+        }
+        let start = j
+        while j < n && !is_space(chars[j]) {
+          j += 1
+        }
+        return Some(head_chars(String::from_array(chars[start:j]), 80))
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+/// Match `(cat > \S*moon\.mod|moon new)` and `"/work" not in cmd.split("moon.mod")[0][-80:]`
+fn is_scratch_moon(cmd : String) -> Bool {
+  let chars = cmd.to_array()
+  let n = chars.length()
+  let mut matched = cmd.contains("moon new")
+  if !matched {
+    for i = 0; i < n; i = i + 1 {
+      match match_lit(chars, i, "cat > ") {
+        Some(j0) => {
+          let mut j = j0
+          let start = j
+          while j < n && !is_space(chars[j]) {
+            j += 1
+          }
+          let token = String::from_array(chars[start:j])
+          if token.contains("moon.mod") {
+            matched = true
+            break
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  if !matched {
+    return false
+  }
+  let before = match cmd.find("moon.mod") {
+    Some(idx) => cmd[:idx].to_owned()
+    None => cmd
+  }
+  !tail_chars(before, 80).contains("/work")
+}
+
+///|
+/// Match `(rustc\s+\S+\.rs|cargo new|cargo init)`
+fn is_scratch_rust(cmd : String) -> Bool {
+  if cmd.contains("cargo new") || cmd.contains("cargo init") {
+    return true
+  }
+  let chars = cmd.to_array()
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    match match_lit(chars, i, "rustc") {
+      Some(j0) => {
+        let mut j = j0
+        let s0 = j
+        while j < n && is_space(chars[j]) {
+          j += 1
+        }
+        if j > s0 {
+          let start = j
+          while j < n && !is_space(chars[j]) {
+            j += 1
+          }
+          let tok = String::from_array(chars[start:j])
+          match tok.find(".rs") {
+            Some(idx) if idx > 0 => return true
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+fn main {
+  let mut analysis_dir = "analysis"
+  let args = @env.args()
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--analysis-dir" | "--dir" =>
+        if i + 1 < args.length() {
+          analysis_dir = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run analysis/scripts/api_discovery.mbtx -- [--analysis-dir DIR]",
+        )
+        return
+      }
+      _ => ()
+    }
+    i += 1
+  }
+
+  let data = match
+    @json.parse(@fs.read_text("\{analysis_dir}/bash_commands.json")) {
+    Array(a) => a
+    _ => abort("expected JSON array in bash_commands.json")
+  }
+
+  let out : Array[Json] = []
+  let counts : Map[String, Int32] = Map([])
+  let ide_doc_lines : Array[String] = []
+
+  for item in data {
+    let x = match item {
+      Object(m) => m
+      _ => continue
+    }
+    let cmd = j_str(x, "cmd")
+    let items : Array[(String, String)] = []
+    for q in find_ide_doc(cmd) {
+      items.push(("ide_doc", q))
+    }
+    for k in find_ide_subcmds(cmd) {
+      items.push(("ide_\{k}", ""))
+    }
+    if cmd.contains("moon explain") {
+      items.push(("moon_explain", ""))
+    }
+    match find_read_core_source(cmd) {
+      Some(p) => items.push(("read_core_source", p))
+      None => ()
+    }
+    if cmd.contains("rustc --explain") {
+      items.push(("rustc_explain", ""))
+    }
+    if cmd.contains(".rustup") ||
+      cmd.contains("rust-src") ||
+      cmd.contains("/rustlib/") {
+      items.push(("read_rust_std_source", ""))
+    }
+    if is_scratch_moon(cmd) {
+      items.push(("scratch_moon_project", ""))
+    }
+    if is_scratch_rust(cmd) {
+      items.push(("scratch_rust_program", ""))
+    }
+    let trial = j_str(x, "trial")
+    let m_name = j_str(x, "m")
+    let step = j_int(x, "step")
+    let o = j_str(x, "out")
+    let out_head = head_chars(o, 400)
+    let cmd_head = head_chars(cmd, 300)
+    for pair in items {
+      let (kind, q) = pair
+      let found_json : Json = if kind == "ide_doc" {
+        let f = !(o.trim().length() == 0 ||
+          (
+            head_chars(o, 30).contains("Exit code 1") &&
+            q == "Int::unsafe_to_char"
+          )) &&
+          !head_chars(o, 200).to_lower().contains("not found")
+        Json::boolean(f)
+      } else {
+        Json::null()
+      }
+      let obj : Map[String, Json] = Map([])
+      obj["trial"] = Json::string(trial)
+      obj["m"] = Json::string(m_name)
+      obj["step"] = Json::number(step.to_double())
+      obj["kind"] = Json::string(kind)
+      obj["query"] = Json::string(q)
+      obj["found"] = found_json
+      obj["cmd"] = Json::string(cmd_head)
+      obj["out_head"] = Json::string(out_head)
+      out.push(Json::object(obj))
+      let ck = "('\{trial}', '\{kind}')"
+      counts[ck] = counts.get(ck).unwrap_or(0) + 1
+      if kind == "ide_doc" {
+        let preview = head_chars(out_head, 150).replace_all(old="\n", new=" | ")
+        ide_doc_lines.push("\{trial} \{m_name} '\{q}' -> \{preview}")
+      }
+    }
+  }
+
+  @fs.write_text(
+    "\{analysis_dir}/api_discovery.json",
+    Json::array(out).stringify(indent=1),
+    create_mode=CreateOrTruncate,
+  )
+  let keys : Array[String] = []
+  for k, _ in counts {
+    keys.push(k)
+  }
+  keys.sort_by(fn(a, b) { a.lexical_compare(b) })
+  for k in keys {
+    println("\{k} \{counts[k]}")
+  }
+  for line in ide_doc_lines {
+    println(line)
+  }
+}

@@ -1,0 +1,932 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/math",
+}
+----
+
+///|
+/// Root-cause classification of every failed build/check attempt (manual labels,
+/// made by reading each attempt's diagnostics and the agent's follow-up), plus
+/// an estimate of what each failure cost: API calls and output chars from the
+/// failed attempt until the next successful build, and the context size at that
+/// point. Writes analysis/compile_errors.json and analysis/compile_errors.csv.
+///
+/// Usage: moon run analysis/scripts/classify_errors.mbtx -- [--runs DIR] [--analysis-dir DIR]
+fn expand_home(p : String) -> String {
+  if p.has_prefix("~/") {
+    match @env.get_env_var("HOME") {
+      Some(home) => "\{home}\{p[1:]}"
+      None => p
+    }
+  } else if p == "~" {
+    @env.get_env_var("HOME").unwrap_or(p)
+  } else {
+    p
+  }
+}
+
+///|
+fn j_str(m : Map[String, Json], k : String) -> String {
+  match m.get(k) {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+fn j_int(m : Map[String, Json], k : String) -> Int32 {
+  match m.get(k) {
+    Some(Number(n, ..)) => n.to_int()
+    _ => 0
+  }
+}
+
+///|
+fn j_int64(m : Map[String, Json], k : String) -> Int64 {
+  match m.get(k) {
+    Some(Number(n, ..)) => n.to_int64()
+    _ => 0L
+  }
+}
+
+///|
+fn j_bool(m : Map[String, Json], k : String) -> Bool {
+  match m.get(k) {
+    Some(True) => true
+    _ => false
+  }
+}
+
+///|
+fn head_chars(s : String, limit : Int32) -> String {
+  let chars = s.to_array()
+  if chars.length() <= limit {
+    s
+  } else {
+    String::from_array(chars[0:limit])
+  }
+}
+
+///|
+fn first_line(s : String) -> String {
+  match s.find("\n") {
+    Some(idx) => s[:idx].to_owned()
+    None => s
+  }
+}
+
+///|
+fn csv_escape(s : String) -> String {
+  if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+    let q = s.replace_all(old="\"", new="\"\"")
+    "\"\{q}\""
+  } else {
+    s
+  }
+}
+
+///|
+fn pad_right(s : String, width : Int32) -> String {
+  let out = StringBuilder()
+  out.write_string(s)
+  for _i = s.length(); _i < width; _i = _i + 1 {
+    out.write_char(' ')
+  }
+  out.to_string()
+}
+
+///|
+fn pad_left(s : String, width : Int32) -> String {
+  let out = StringBuilder()
+  for _i = s.length(); _i < width; _i = _i + 1 {
+    out.write_char(' ')
+  }
+  out.write_string(s)
+  out.to_string()
+}
+
+///|
+fn round_half_even(x : Double) -> Int64 {
+  let f = @math.floor(x)
+  let diff = x - f
+  if diff < 0.5 {
+    f.to_int64()
+  } else if diff > 0.5 {
+    (f + 1.0).to_int64()
+  } else {
+    let fi = f.to_int64()
+    if fi % 2L == 0L {
+      fi
+    } else {
+      fi + 1L
+    }
+  }
+}
+
+///|
+fn cats_map() -> Map[String, (String, String)] {
+  Map([
+    (
+      "reserved_word",
+      (
+        "lang", "Identifier is a (reserved) keyword: `using` error; renames forced by `alias` warnings",
+      ),
+    ),
+    (
+      "tuple_mut_pattern",
+      ("lang", "`let (mut a, b) = ...` is not valid syntax (Rust habit)"),
+    ),
+    (
+      "ctor_dotdot_positional",
+      (
+        "lang", "`C(..)` wildcard rejected for constructors with positional args",
+      ),
+    ),
+    (
+      "error_effect",
+      (
+        "lang", "raise/effect typing: missing `raise` in signature, non-raising fn where raising fn type expected",
+      ),
+    ),
+    (
+      "closure_effect_syntax",
+      ("lang", "`fn(x) raise E -> T` instead of `fn(x) -> T raise E`"),
+    ),
+    (
+      "loop_value_nobreak",
+      ("lang", "`while true { return ... }` in value position needs `nobreak`"),
+    ),
+    (
+      "old_generic_syntax",
+      ("lang", "`fn f[T]` instead of `fn[T] f` (removed syntax)"),
+    ),
+    (
+      "unknown_core_api",
+      (
+        "lang", "non-existent / wrong core API (map_raise, StringView vs String result)",
+      ),
+    ),
+    (
+      "int_width_numeric",
+      ("lang", "Int vs Int64 mixing / wrong conversion method"),
+    ),
+    (
+      "ambiguous_constructor",
+      ("lang", "same constructor name in two enums in one package"),
+    ),
+    (
+      "field_fn_call",
+      (
+        "lang", "calling a closure-typed struct field as a method (needs `(x.f)(...)`)",
+      ),
+    ),
+    (
+      "pkg_import",
+      ("lang", "package used without import in moon.pkg / module file missing"),
+    ),
+    (
+      "unused_mut_is_error",
+      ("lang", "warning 0015 (unused mut field) is a hard error"),
+    ),
+    (
+      "for_in_custom_type",
+      ("lang", "`for x in y` on a user type without `iter()`"),
+    ),
+    (
+      "borrow_checker",
+      ("lang", "Rust ownership/borrowing (E0502/E0506/E0507/E0521)"),
+    ),
+    (
+      "rust_type_inference",
+      ("lang", "Rust closure/Result type annotations needed (E0282/E0283)"),
+    ),
+    ("rust_immutable_binding", ("lang", "assign to non-mut binding (E0384)")),
+    (
+      "rust_missing_trait_impl",
+      ("lang", "operator on type without PartialEq derive (E0369)"),
+    ),
+    (
+      "exhaustiveness",
+      ("neutral", "new enum variant not handled in existing matches"),
+    ),
+    (
+      "refactor_ripple",
+      (
+        "neutral", "signature/struct/constructor changed, call sites not yet updated",
+      ),
+    ),
+    (
+      "work_in_progress",
+      ("neutral", "checked before the referenced code was written / typo"),
+    ),
+    (
+      "error_hidden_by_output_filter",
+      (
+        "lang", "error not visible because output was piped through tail/grep and warnings buried it (needed a re-run)",
+      ),
+    ),
+  ])
+}
+
+///|
+fn labels_map() -> Map[String, (String, Array[String])] {
+  Map([
+    ("moonbit-t1|m01|14", ("unknown_core_api", [])),
+    ("moonbit-t1|m01|29", ("unknown_core_api", [])),
+    ("moonbit-t1|m02|24", ("work_in_progress", [])),
+    ("moonbit-t1|m02|25", ("old_generic_syntax", [])),
+    ("moonbit-t1|m03|19", ("exhaustiveness", [])),
+    ("moonbit-t1|m03|27", ("refactor_ripple", [])),
+    ("moonbit-t1|m04|24", ("tuple_mut_pattern", [])),
+    ("moonbit-t1|m05|23", ("reserved_word", [])),
+    ("moonbit-t1|m05|24", ("reserved_word", [])),
+    ("moonbit-t1|m05|51", ("work_in_progress", [])),
+    ("moonbit-t1|m06|23", ("error_hidden_by_output_filter", ["exhaustiveness"])),
+    ("moonbit-t1|m06|24", ("exhaustiveness", [])),
+    ("moonbit-t1|m06|28", ("refactor_ripple", ["error_effect"])),
+    ("moonbit-t1|m06|33", ("refactor_ripple", [])),
+    ("moonbit-t1|m06|52", ("refactor_ripple", [])),
+    ("moonbit-t1|m07|29", ("exhaustiveness", [])),
+    ("moonbit-t1|m07|33", ("work_in_progress", [])),
+    ("moonbit-t1|m09|16", ("error_hidden_by_output_filter", ["pkg_import"])),
+    ("moonbit-t1|m09|17", ("pkg_import", [])),
+    ("moonbit-t2|m01|30", ("reserved_word", [])),
+    ("moonbit-t2|m02|27", ("int_width_numeric", [])),
+    (
+      "moonbit-t2|m03|28",
+      (
+        "work_in_progress",
+        ["reserved_word", "refactor_ripple", "for_in_custom_type"],
+      ),
+    ),
+    ("moonbit-t2|m03|29", ("reserved_word", ["work_in_progress"])),
+    ("moonbit-t2|m03|30", ("work_in_progress", [])),
+    ("moonbit-t2|m04|23", ("refactor_ripple", [])),
+    (
+      "moonbit-t2|m05|25",
+      (
+        "reserved_word",
+        ["ctor_dotdot_positional", "field_fn_call", "loop_value_nobreak"],
+      ),
+    ),
+    ("moonbit-t2|m05|26", ("ctor_dotdot_positional", ["reserved_word"])),
+    ("moonbit-t2|m06|33", ("error_effect", [])),
+    ("moonbit-t2|m06|35", ("closure_effect_syntax", [])),
+    ("moonbit-t2|m06|123", ("exhaustiveness", [])),
+    ("moonbit-t2|m07|23", ("exhaustiveness", [])),
+    ("moonbit-t2|m07|25", ("ctor_dotdot_positional", [])),
+    ("moonbit-t2|m07|26", ("exhaustiveness", [])),
+    ("moonbit-t3|m01|12", ("reserved_word", ["loop_value_nobreak"])),
+    ("moonbit-t3|m01|15", ("work_in_progress", [])),
+    (
+      "moonbit-t3|m02|24",
+      ("error_hidden_by_output_filter", ["ambiguous_constructor"]),
+    ),
+    ("moonbit-t3|m02|25", ("ambiguous_constructor", [])),
+    ("moonbit-t3|m02|30", ("error_effect", [])),
+    (
+      "moonbit-t3|m04|16",
+      ("error_hidden_by_output_filter", ["work_in_progress"]),
+    ),
+    ("moonbit-t3|m04|22", ("tuple_mut_pattern", [])),
+    ("moonbit-t3|m05|21", ("refactor_ripple", ["reserved_word"])),
+    ("moonbit-t3|m06|34", ("work_in_progress", [])),
+    ("moonbit-t3|m06|66", ("refactor_ripple", [])),
+    ("moonbit-t3|m06|151", ("tuple_mut_pattern", ["refactor_ripple"])),
+    ("moonbit-t3|m06|152", ("tuple_mut_pattern", [])),
+    ("moonbit-t3|m06|154", ("refactor_ripple", [])),
+    ("moonbit-t3|m06|156", ("refactor_ripple", ["unused_mut_is_error"])),
+    ("moonbit-t3|m06|158", ("refactor_ripple", ["unused_mut_is_error"])),
+    ("rust-t1|m01|30", ("rust_immutable_binding", [])),
+    ("rust-t1|m04|18", ("refactor_ripple", [])),
+    ("rust-t1|m07|24", ("refactor_ripple", ["exhaustiveness"])),
+    ("rust-t1|m09|25", ("borrow_checker", ["rust_missing_trait_impl"])),
+    ("rust-t2|m02|17", ("refactor_ripple", [])),
+    ("rust-t2|m03|30", ("borrow_checker", [])),
+    ("rust-t2|m04|20", ("rust_type_inference", [])),
+    ("rust-t2|m06|26", ("work_in_progress", [])),
+    ("rust-t2|m07|34", ("borrow_checker", [])),
+    ("rust-t3|m02|35", ("work_in_progress", [])),
+    ("rust-t3|m03|17", ("borrow_checker", [])),
+    ("rust-t3|m05|30", ("refactor_ripple", [])),
+    ("rust-t3|m05|31", ("refactor_ripple", [])),
+    ("rust-t3|m06|178", ("refactor_ripple", [])),
+    ("rust-t3|m07|25", ("refactor_ripple", ["exhaustiveness"])),
+    ("rust-t3|m07|29", ("exhaustiveness", [])),
+  ])
+}
+
+///|
+async fn read_session(
+  runs_opt : String?,
+  trial : String,
+  m : String,
+  session : String,
+) -> String {
+  let candidates : Array[String] = []
+  match runs_opt {
+    Some(r) => {
+      candidates.push("\{r}/\{trial}/records/\{m}/\{session}")
+      candidates.push("\{r}/\{trial}/records/\{m}/\{session}.gz")
+      candidates.push("\{r}/\{trial}/\{m}/\{session}")
+      candidates.push("\{r}/\{trial}/\{m}/\{session}.gz")
+    }
+    None => {
+      let live = expand_home("~/minisql-bench-runs")
+      candidates.push("\{live}/\{trial}/records/\{m}/\{session}")
+      candidates.push("\{live}/\{trial}/records/\{m}/\{session}.gz")
+      candidates.push("runs/\{trial}/\{m}/\{session}")
+      candidates.push("runs/\{trial}/\{m}/\{session}.gz")
+    }
+  }
+  for path in candidates {
+    if @fs.exists(path) {
+      if path.has_suffix(".gz") {
+        let r = @process.run("gzip", ["-dc", path], stdout=Collect)
+        return @utf8.decode_lossy(r.stdout_binary())
+      } else {
+        return @utf8.decode_lossy(@fs.read_binary(path))
+      }
+    }
+  }
+  abort("session transcript not found for \{trial}/\{m}/\{session}")
+}
+
+///|
+fn write_hex4(sb : StringBuilder, v : Int32) -> Unit {
+  let digits = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+  ]
+  sb.write_string("\\u")
+  sb.write_char(digits[(v >> 12) & 0xf])
+  sb.write_char(digits[(v >> 8) & 0xf])
+  sb.write_char(digits[(v >> 4) & 0xf])
+  sb.write_char(digits[v & 0xf])
+}
+
+///|
+fn write_py_json_str(sb : StringBuilder, s : String) -> Unit {
+  sb.write_char('"')
+  for c in s {
+    let cp = c.to_int()
+    if c == '"' {
+      sb.write_string("\\\"")
+    } else if c == '\\' {
+      sb.write_string("\\\\")
+    } else if cp == 0x08 {
+      sb.write_string("\\b")
+    } else if cp == 0x0c {
+      sb.write_string("\\f")
+    } else if cp == 0x0a {
+      sb.write_string("\\n")
+    } else if cp == 0x0d {
+      sb.write_string("\\r")
+    } else if cp == 0x09 {
+      sb.write_string("\\t")
+    } else if cp < 0x20 || (cp >= 0x7f && cp <= 0xffff) {
+      write_hex4(sb, cp)
+    } else if cp > 0xffff {
+      let u = cp - 0x10000
+      write_hex4(sb, 0xd800 + (u >> 10))
+      write_hex4(sb, 0xdc00 + (u & 0x3ff))
+    } else {
+      sb.write_char(c)
+    }
+  }
+  sb.write_char('"')
+}
+
+///|
+/// Serialize JSON matching Python's `json.dumps(obj)` default formatting
+/// (`ensure_ascii=True`, `separators=(", ", ": ")`).
+fn write_py_json(sb : StringBuilder, j : Json) -> Unit {
+  match j {
+    Null => sb.write_string("null")
+    True => sb.write_string("true")
+    False => sb.write_string("false")
+    Number(n, repr~) =>
+      match repr {
+        Some(r) => sb.write_string(r)
+        None => {
+          let i = n.to_int64()
+          if i.to_double() == n {
+            sb.write_string(i.to_string())
+          } else {
+            sb.write_string(n.to_string())
+          }
+        }
+      }
+    String(s) => write_py_json_str(sb, s)
+    Array(arr) => {
+      sb.write_char('[')
+      for i = 0; i < arr.length(); i = i + 1 {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        write_py_json(sb, arr[i])
+      }
+      sb.write_char(']')
+    }
+    Object(m) => {
+      sb.write_char('{')
+      let mut first = true
+      for k, v in m {
+        if !first {
+          sb.write_string(", ")
+        }
+        first = false
+        write_py_json_str(sb, k)
+        sb.write_string(": ")
+        write_py_json(sb, v)
+      }
+      sb.write_char('}')
+    }
+  }
+}
+
+///|
+fn py_json_dumps(j : Json) -> String {
+  let sb = StringBuilder()
+  write_py_json(sb, j)
+  sb.to_string()
+}
+
+///|
+fn content_item_chars(c : Map[String, Json]) -> Int32 {
+  if j_str(c, "type") == "tool_use" {
+    match c.get("input") {
+      Some(inp) => py_json_dumps(inp).to_array().length()
+      None => 2
+    }
+  } else {
+    let t = j_str(c, "text")
+    if t.length() > 0 {
+      t.to_array().length()
+    } else {
+      j_str(c, "thinking").to_array().length()
+    }
+  }
+}
+
+///|
+fn compute_fix_cost(
+  session_text : String,
+  fail_step : Int32,
+  ok_step : Int32?,
+) -> (Int32, Int32, Int64) {
+  let mut step = 0
+  let calls : Map[String, Bool] = Map([])
+  let mut chars = 0
+  let mut ctx = 0L
+  let mut active = false
+  for lv in session_text.split("\n") {
+    if lv.trim().length() == 0 {
+      continue
+    }
+    let ev = match (@json.parse(lv) catch { _ => continue }) {
+      Object(m) => m
+      _ => continue
+    }
+    if j_str(ev, "type") != "assistant" {
+      continue
+    }
+    let msg = match ev.get("message") {
+      Some(Object(m)) => m
+      _ => continue
+    }
+    let items = match msg.get("content") {
+      Some(Array(a)) => a
+      _ => []
+    }
+    for ci in items {
+      match ci {
+        Object(c) => {
+          if j_str(c, "type") == "tool_use" {
+            step += 1
+          }
+          if active {
+            chars += content_item_chars(c)
+          }
+        }
+        _ => ()
+      }
+    }
+    let in_range = step > fail_step &&
+      (match ok_step {
+        None => true
+        Some(ok) => step <= ok
+      })
+    if in_range {
+      if !active {
+        active = true
+        for ci in items {
+          match ci {
+            Object(c) => chars += content_item_chars(c)
+            _ => ()
+          }
+        }
+      }
+      calls[j_str(msg, "id")] = true
+      match msg.get("usage") {
+        Some(Object(u)) => {
+          let tot = j_int64(u, "input_tokens") +
+            j_int64(u, "cache_read_input_tokens") +
+            j_int64(u, "cache_creation_input_tokens")
+          if tot > ctx {
+            ctx = tot
+          }
+        }
+        _ => ()
+      }
+    }
+    match ok_step {
+      Some(ok) if step > ok => break
+      _ => ()
+    }
+  }
+  (calls.length(), chars, ctx)
+}
+
+///|
+struct AttemptRow {
+  trial : String
+  lang : String
+  m : String
+  session : String
+  step : Int32
+  primary : String
+  secondary : Array[String]
+  kind : String
+  n_errors : Int32
+  codes : Array[String]
+  diagnostics : Array[(String, String, String?, Int32?, String)]
+  calls_to_next_build : Int32
+  assistant_chars_to_next_build : Int32
+  calls_to_green_build : Int32
+  assistant_chars_to_green_build : Int32
+  context_tokens : Int64
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let mut runs_opt : String? = None
+  let mut analysis_dir = "analysis"
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--runs" | "--runs-dir" =>
+        if i + 1 < args.length() {
+          runs_opt = Some(expand_home(args[i + 1]))
+          i += 1
+        }
+      "--analysis-dir" | "--dir" =>
+        if i + 1 < args.length() {
+          analysis_dir = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run analysis/scripts/classify_errors.mbtx -- [--runs DIR] [--analysis-dir DIR]",
+        )
+        return
+      }
+      _ => ()
+    }
+    i += 1
+  }
+
+  let cats = cats_map()
+  let labels = labels_map()
+  let builds_json = match
+    @json.parse(@fs.read_text("\{analysis_dir}/builds.json")) {
+    Array(a) => a
+    _ => abort("expected JSON array in builds.json")
+  }
+  let builds : Array[Map[String, Json]] = []
+  let by_sess : Map[String, Array[(Int32, Bool)]] = Map([])
+  for item in builds_json {
+    match item {
+      Object(b) => {
+        builds.push(b)
+        let skey = "\{j_str(b, "trial")}|\{j_str(b, "m")}|\{j_str(b, "session")}"
+        let arr = match by_sess.get(skey) {
+          Some(a) => a
+          None => {
+            let a : Array[(Int32, Bool)] = []
+            by_sess[skey] = a
+            a
+          }
+        }
+        arr.push((j_int(b, "step"), j_bool(b, "failed")))
+      }
+      _ => ()
+    }
+  }
+
+  let sess_cache : Map[String, String] = Map([])
+  let rows : Array[AttemptRow] = []
+
+  for b in builds {
+    if !j_bool(b, "failed") {
+      continue
+    }
+    let trial = j_str(b, "trial")
+    let lang = j_str(b, "lang")
+    let m = j_str(b, "m")
+    let session = j_str(b, "session")
+    let step = j_int(b, "step")
+    let lkey = "\{trial}|\{m}|\{step}"
+    let (prim, sec) = match labels.get(lkey) {
+      Some(pair) => pair
+      None => abort("missing manual label for \{lkey}")
+    }
+    let skey = "\{trial}|\{m}|\{session}"
+    let text = match sess_cache.get(skey) {
+      Some(t) => t
+      None => {
+        let t = read_session(runs_opt, trial, m, session)
+        sess_cache[skey] = t
+        t
+      }
+    }
+    let sess_builds = by_sess.get(skey).unwrap_or([])
+    let mut green_step : Int32? = None
+    let mut next_step : Int32? = None
+    for sb in sess_builds {
+      if sb.0 > step {
+        if next_step is None {
+          next_step = Some(sb.0)
+        }
+        if !sb.1 && green_step is None {
+          green_step = Some(sb.0)
+        }
+      }
+    }
+    let (calls_green, chars_green, _) = compute_fix_cost(text, step, green_step)
+    let (calls_next, chars_next, ctx) = compute_fix_cost(text, step, next_step)
+
+    let diags : Array[(String, String, String?, Int32?, String)] = []
+    let code_set : Map[String, Bool] = Map([])
+    match b.get("diags") {
+      Some(Array(ds)) =>
+        for di in ds {
+          match di {
+            Object(d) if j_str(d, "sev") == "error" => {
+              let code = j_str(d, "code")
+              code_set[code] = true
+              let msg = head_chars(first_line(j_str(d, "msg")), 200)
+              let file : String? = match d.get("file") {
+                Some(String(s)) => Some(s)
+                _ => None
+              }
+              let line : Int32? = match d.get("line") {
+                Some(Number(n, ..)) => Some(n.to_int())
+                _ => None
+              }
+              let src = head_chars(j_str(d, "src"), 160)
+              diags.push((code, msg, file, line, src))
+            }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+    let codes : Array[String] = []
+    for c, _ in code_set {
+      codes.push(c)
+    }
+    codes.sort_by(fn(a, b) { a.lexical_compare(b) })
+    let kind = cats[prim].0
+    rows.push({
+      trial,
+      lang,
+      m,
+      session,
+      step,
+      primary: prim,
+      secondary: sec,
+      kind,
+      n_errors: diags.length(),
+      codes,
+      diagnostics: diags,
+      calls_to_next_build: calls_next,
+      assistant_chars_to_next_build: chars_next,
+      calls_to_green_build: calls_green,
+      assistant_chars_to_green_build: chars_green,
+      context_tokens: ctx,
+    })
+  }
+
+  // Write compile_errors.json
+  let cats_json : Map[String, Json] = Map([])
+  for k, v in cats {
+    cats_json[k] = Json::array([Json::string(v.0), Json::string(v.1)])
+  }
+  let attempts_json : Array[Json] = []
+  for r in rows {
+    let sec_j : Array[Json] = []
+    for s in r.secondary {
+      sec_j.push(Json::string(s))
+    }
+    let codes_j : Array[Json] = []
+    for c in r.codes {
+      codes_j.push(Json::string(c))
+    }
+    let diags_j : Array[Json] = []
+    for d in r.diagnostics {
+      let dm : Map[String, Json] = Map([])
+      dm["code"] = Json::string(d.0)
+      dm["msg"] = Json::string(d.1)
+      dm["file"] = match d.2 {
+        Some(f) => Json::string(f)
+        None => Json::null()
+      }
+      dm["line"] = match d.3 {
+        Some(l) => Json::number(l.to_double())
+        None => Json::null()
+      }
+      dm["src"] = Json::string(d.4)
+      diags_j.push(Json::object(dm))
+    }
+    let obj : Map[String, Json] = Map([])
+    obj["trial"] = Json::string(r.trial)
+    obj["lang"] = Json::string(r.lang)
+    obj["m"] = Json::string(r.m)
+    obj["session"] = Json::string(r.session)
+    obj["step"] = Json::number(r.step.to_double())
+    obj["primary"] = Json::string(r.primary)
+    obj["secondary"] = Json::array(sec_j)
+    obj["kind"] = Json::string(r.kind)
+    obj["n_errors"] = Json::number(r.n_errors.to_double())
+    obj["codes"] = Json::array(codes_j)
+    obj["diagnostics"] = Json::array(diags_j)
+    obj["calls_to_green_build"] = Json::number(
+      r.calls_to_green_build.to_double(),
+    )
+    obj["assistant_chars_to_green_build"] = Json::number(
+      r.assistant_chars_to_green_build.to_double(),
+    )
+    obj["context_tokens"] = Json::number(r.context_tokens.to_double())
+    obj["calls_to_next_build"] = Json::number(r.calls_to_next_build.to_double())
+    obj["assistant_chars_to_next_build"] = Json::number(
+      r.assistant_chars_to_next_build.to_double(),
+    )
+    attempts_json.push(Json::object(obj))
+  }
+  let top_json : Map[String, Json] = Map([])
+  top_json["categories"] = Json::object(cats_json)
+  top_json["attempts"] = Json::array(attempts_json)
+  @fs.write_text(
+    "\{analysis_dir}/compile_errors.json",
+    Json::object(top_json).stringify(indent=1),
+    create_mode=CreateOrTruncate,
+  )
+
+  // Write compile_errors.csv
+  let csv_lines : Array[String] = [
+    "lang,trial,milestone,step,primary,secondary,kind,n_errors,codes,calls_to_next_build,assistant_chars_to_next_build,calls_to_green_build,assistant_chars_to_green_build,context_tokens,first_error",
+  ]
+  for r in rows {
+    let (fe_code, fe_msg) = if r.diagnostics.is_empty() {
+      ("", "")
+    } else {
+      (r.diagnostics[0].0, r.diagnostics[0].1)
+    }
+    let first_err = "[\{fe_code}] \{head_chars(fe_msg, 120)}"
+    let fields = [
+      csv_escape(r.lang),
+      csv_escape(r.trial),
+      csv_escape(r.m),
+      r.step.to_string(),
+      csv_escape(r.primary),
+      csv_escape(r.secondary.join(";")),
+      csv_escape(r.kind),
+      r.n_errors.to_string(),
+      csv_escape(r.codes.join(" ")),
+      r.calls_to_next_build.to_string(),
+      r.assistant_chars_to_next_build.to_string(),
+      r.calls_to_green_build.to_string(),
+      r.assistant_chars_to_green_build.to_string(),
+      r.context_tokens.to_string(),
+      csv_escape(first_err),
+    ]
+    csv_lines.push(fields.join(","))
+  }
+  @fs.write_text(
+    "\{analysis_dir}/compile_errors.csv",
+    csv_lines.join("\r\n") + "\r\n",
+    create_mode=CreateOrTruncate,
+  )
+
+  // Print summary
+  for lang in ["moonbit", "rust"] {
+    let rs : Array[AttemptRow] = []
+    for r in rows {
+      if r.lang == lang {
+        rs.push(r)
+      }
+    }
+    println("\n\{lang}: \{rs.length()} failed attempts")
+    let prim_c : Map[String, Int32] = Map([])
+    let any_c : Map[String, Int32] = Map([])
+    for r in rs {
+      prim_c[r.primary] = prim_c.get(r.primary).unwrap_or(0) + 1
+      let seen : Map[String, Bool] = Map([])
+      seen[r.primary] = true
+      for s in r.secondary {
+        seen[s] = true
+      }
+      for c, _ in seen {
+        any_c[c] = any_c.get(c).unwrap_or(0) + 1
+      }
+    }
+    let entries : Array[(String, Int32)] = []
+    for c, n in any_c {
+      entries.push((c, n))
+    }
+    entries.sort_by(fn(a, b) {
+      let sa = -(prim_c.get(a.0).unwrap_or(0) * 100 + a.1)
+      let sb = -(prim_c.get(b.0).unwrap_or(0) * 100 + b.1)
+      if sa != sb {
+        sa.compare(sb)
+      } else {
+        a.0.lexical_compare(b.0)
+      }
+    })
+    for e in entries {
+      let (c, n) = e
+      let mut nc = 0
+      let mut nch = 0
+      let mut gc = 0
+      let mut ctx_sum = 0L
+      let mut sub_n = 0
+      let tset : Map[String, Bool] = Map([])
+      for r in rs {
+        if r.primary == c {
+          nc += r.calls_to_next_build
+          nch += r.assistant_chars_to_next_build
+          gc += r.calls_to_green_build
+          ctx_sum += r.context_tokens
+          sub_n += 1
+        }
+        let mut involved = r.primary == c
+        for s in r.secondary {
+          if s == c {
+            involved = true
+          }
+        }
+        if involved {
+          let tc = r.trial.to_array()
+          let suffix = String::from_array(tc[tc.length() - 2:])
+          tset[suffix] = true
+        }
+      }
+      let trials : Array[String] = []
+      for t, _ in tset {
+        trials.push(t)
+      }
+      trials.sort_by(fn(a, b) { a.lexical_compare(b) })
+      let denom = if sub_n > 0 { sub_n } else { 1 }
+      let ctx_avg = round_half_even(ctx_sum.to_double() / denom.to_double())
+      let pcnt = prim_c.get(c).unwrap_or(0)
+      println(
+        "  \{pad_right(c, 30)} \{pad_right(cats[c].0, 7)} primary=\{pad_left(pcnt.to_string(), 2)} involved=\{pad_left(n.to_string(), 2)} trials=\{trials.join(",")} next: calls=\{nc} chars=\{nch} | green: calls=\{gc} ctx_avg=\{ctx_avg}",
+      )
+    }
+    let mut lang_n = 0
+    let mut neutral_n = 0
+    for r in rs {
+      if r.kind == "lang" {
+        lang_n += 1
+      } else {
+        neutral_n += 1
+      }
+    }
+    println("  by kind: lang=\{lang_n}, neutral=\{neutral_n}")
+    for kind in ["lang", "neutral"] {
+      let mut nc = 0
+      let mut nch = 0
+      let mut ctx_sum = 0L
+      let mut cnt = 0
+      for r in rs {
+        if r.kind == kind {
+          nc += r.calls_to_next_build
+          nch += r.assistant_chars_to_next_build
+          ctx_sum += r.context_tokens
+          cnt += 1
+        }
+      }
+      let denom = if cnt > 0 { cnt } else { 1 }
+      let avg_ctx = round_half_even(ctx_sum.to_double() / denom.to_double())
+      println(
+        "   \{kind}: next-build calls=\{nc} chars=\{nch} avg_ctx=\{avg_ctx}",
+      )
+    }
+  }
+}

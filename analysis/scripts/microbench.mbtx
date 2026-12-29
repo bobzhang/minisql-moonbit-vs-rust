@@ -1,0 +1,227 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/math",
+}
+----
+
+///|
+/// Run the controlled micro-benchmarks in analysis/microbench/ on every trial's
+/// release binary: 5 runs, median, output checked against .expected.
+/// Writes analysis/microbench_times.json and analysis/microbench_times.csv.
+///
+/// Usage: moon run analysis/scripts/microbench.mbtx -- <scratch_ws_dir> [--analysis-dir DIR]
+fn normalize(output : String) -> String {
+  let lines : Array[String] = []
+  for lv in output.split("\n") {
+    let l = lv.to_owned()
+    if l.has_prefix("Error:") {
+      lines.push("Error")
+    } else {
+      lines.push(l)
+    }
+  }
+  lines.join("\n")
+}
+
+///|
+fn median(xs : Array[Double]) -> Double {
+  let s = xs.copy()
+  s.sort_by(fn(a, b) { a.compare(b) })
+  let n = s.length()
+  if n % 2 == 1 {
+    s[n / 2]
+  } else {
+    (s[n / 2 - 1] + s[n / 2]) / 2.0
+  }
+}
+
+///|
+fn mean(xs : Array[Double]) -> Double {
+  let mut s = 0.0
+  for x in xs {
+    s += x
+  }
+  s / xs.length().to_double()
+}
+
+///|
+fn round_half_even(x : Double) -> Int64 {
+  let f = @math.floor(x)
+  let diff = x - f
+  if diff < 0.5 {
+    f.to_int64()
+  } else if diff > 0.5 {
+    (f + 1.0).to_int64()
+  } else {
+    let fi = f.to_int64()
+    if fi % 2L == 0L {
+      fi
+    } else {
+      fi + 1L
+    }
+  }
+}
+
+///|
+fn fmt_fixed(x : Double, digits : Int32) -> String {
+  let neg = x < 0.0
+  let ax = if neg { -x } else { x }
+  let mut scale = 1.0
+  let mut iscale = 1L
+  for _i = 0; _i < digits; _i = _i + 1 {
+    scale *= 10.0
+    iscale *= 10L
+  }
+  let scaled = round_half_even(ax * scale)
+  let int_part = scaled / iscale
+  let frac_part = scaled % iscale
+  let sign = if neg && scaled != 0L { "-" } else { "" }
+  if digits == 0 {
+    "\{sign}\{int_part}"
+  } else {
+    let frac_raw = frac_part.to_string()
+    let pad = StringBuilder()
+    for _i = frac_raw.length(); _i < digits; _i = _i + 1 {
+      pad.write_char('0')
+    }
+    pad.write_string(frac_raw)
+    "\{sign}\{int_part}.\{pad.to_string()}"
+  }
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let mut ws = ""
+  let mut analysis_dir = "analysis"
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--analysis-dir" | "--dir" =>
+        if i + 1 < args.length() {
+          analysis_dir = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run analysis/scripts/microbench.mbtx -- <scratch_ws_dir> [--analysis-dir DIR]",
+        )
+        return
+      }
+      a => if ws.length() == 0 { ws = a }
+    }
+    i += 1
+  }
+  if ws.length() == 0 {
+    println(
+      "Usage: moon run analysis/scripts/microbench.mbtx -- <scratch_ws_dir> [--analysis-dir DIR]",
+    )
+    @env.exit(2)
+  }
+
+  let mb_dir = "\{analysis_dir}/microbench"
+  let trials = [
+    "rust-t1", "rust-t2", "rust-t3", "moonbit-t1", "moonbit-t2", "moonbit-t3",
+  ]
+  let entries = @fs.readdir(mb_dir)
+  entries.sort_by(fn(a, b) { a.lexical_compare(b) })
+  let files : Array[String] = []
+  for f in entries {
+    if f.has_prefix("mb_") && f.has_suffix(".sql") {
+      files.push(f)
+    }
+  }
+
+  let res_json : Map[String, Json] = Map([])
+  let medians : Map[String, (Double, Bool)] = Map([])
+
+  for t in trials {
+    let bin = if t.has_prefix("rust") {
+      "\{ws}/\{t}/target/release/minisql"
+    } else {
+      "\{ws}/\{t}/_build/native/release/build/cmd/main/main.exe"
+    }
+    let t_res : Map[String, Json] = Map([])
+    for fname in files {
+      let k = fname[:fname.length() - 4].to_owned()
+      let sql_path = "\{mb_dir}/\{fname}"
+      let exp = normalize(@fs.read_text("\{mb_dir}/\{k}.expected"))
+      let runs : Array[Double] = []
+      let mut ok = true
+      for _rep = 0; _rep < 5; _rep = _rep + 1 {
+        let t0 = @async.now()
+        let run_opt = @async.with_timeout_opt(120000, async fn() {
+          @process.run(
+            bin,
+            [],
+            stdin=FromFile(sql_path),
+            stdout=Collect,
+            stderr=Collect,
+            accepted_exit_code=fn(_) { true },
+          )
+        })
+        let dt = (@async.now() - t0).to_double() / 1000.0
+        runs.push(dt)
+        match run_opt {
+          Some(r) => {
+            let out = @utf8.decode_lossy(r.stdout_binary())
+            ok = ok && normalize(out) == exp
+          }
+          None => ok = false
+        }
+      }
+      let med = median(runs)
+      medians["\{t}|\{k}"] = (med, ok)
+      let runs_j : Array[Json] = []
+      for dt in runs {
+        runs_j.push(Json::number(dt))
+      }
+      let entry : Map[String, Json] = Map([])
+      entry["median_s"] = Json::number(med)
+      entry["runs"] = Json::array(runs_j)
+      entry["correct"] = Json::boolean(ok)
+      t_res[k] = Json::object(entry)
+      println("\{t} \{k} \{fmt_fixed(med, 3)} \{ok}")
+    }
+    res_json[t] = Json::object(t_res)
+  }
+
+  @fs.write_text(
+    "\{analysis_dir}/microbench_times.json",
+    Json::object(res_json).stringify(indent=1),
+    create_mode=CreateOrTruncate,
+  )
+
+  let csv_lines : Array[String] = [
+    "bench,rust-t1,rust-t2,rust-t3,moonbit-t1,moonbit-t2,moonbit-t3,moonbit/rust (mean of trial medians)",
+  ]
+  for fname in files {
+    let k = fname[:fname.length() - 4].to_owned()
+    let cols : Array[String] = [k]
+    let r_vals : Array[Double] = []
+    let m_vals : Array[Double] = []
+    for idx = 0; idx < trials.length(); idx = idx + 1 {
+      let (med, ok) = medians["\{trials[idx]}|\{k}"]
+      if idx < 3 {
+        r_vals.push(med)
+      } else {
+        m_vals.push(med)
+      }
+      let star = if ok { "" } else { "*" }
+      cols.push("\{fmt_fixed(med, 4)}\{star}")
+    }
+    cols.push(fmt_fixed(mean(m_vals) / mean(r_vals), 2))
+    csv_lines.push(cols.join(","))
+  }
+  @fs.write_text(
+    "\{analysis_dir}/microbench_times.csv",
+    csv_lines.join("\r\n") + "\r\n",
+    create_mode=CreateOrTruncate,
+  )
+}

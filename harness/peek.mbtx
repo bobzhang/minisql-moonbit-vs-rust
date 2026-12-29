@@ -1,0 +1,591 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// Live view of running sessions: tokens so far, tool calls, builds, last action.
+///
+/// Usage: moon run harness/peek.mbtx -- [--runs-dir DIR] [TRIAL_DIR_NAME ...]
+fn expand_home(p : String) -> String {
+  if p.has_prefix("~/") {
+    match @env.get_env_var("HOME") {
+      Some(home) => "\{home}\{p[1:]}"
+      None => p
+    }
+  } else if p == "~" {
+    @env.get_env_var("HOME").unwrap_or(p)
+  } else {
+    p
+  }
+}
+
+///|
+fn add_commas(n : Int64) -> String {
+  let neg = n < 0L
+  let s = (if neg { -n } else { n }).to_string()
+  let chars = s.to_array()
+  let len = chars.length()
+  let out = StringBuilder()
+  if neg {
+    out.write_char('-')
+  }
+  for i = 0; i < len; i = i + 1 {
+    if i > 0 && (len - i) % 3 == 0 {
+      out.write_char(',')
+    }
+    out.write_char(chars[i])
+  }
+  out.to_string()
+}
+
+///|
+fn j_str(m : Map[String, Json], k : String) -> String {
+  match m.get(k) {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+fn j_int(m : Map[String, Json], k : String) -> Int64 {
+  match m.get(k) {
+    Some(Number(n, ..)) => n.to_int64()
+    _ => 0L
+  }
+}
+
+///|
+fn text_of(content : Json?) -> String {
+  match content {
+    Some(String(s)) => s
+    Some(Array(arr)) => {
+      let parts : Array[String] = []
+      for item in arr {
+        match item {
+          Object(m) => parts.push(j_str(m, "text"))
+          _ => ()
+        }
+      }
+      parts.join("\n")
+    }
+    _ => ""
+  }
+}
+
+///|
+fn is_space(c : Char) -> Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+///|
+fn is_word_char(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+  (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') ||
+  c == '_'
+}
+
+///|
+fn is_digit(c : Char) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+///|
+fn split_segments(cmd : String) -> Array[String] {
+  let chars = cmd.to_array()
+  let n = chars.length()
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let c = chars[i]
+    if c == ';' || c == '\n' {
+      out.push(buf.to_string())
+      buf.reset()
+      i += 1
+    } else if i + 1 < n &&
+      ((c == '&' && chars[i + 1] == '&') || (c == '|' && chars[i + 1] == '|')) {
+      out.push(buf.to_string())
+      buf.reset()
+      i += 2
+    } else if c == '|' {
+      out.push(buf.to_string())
+      buf.reset()
+      i += 1
+    } else {
+      buf.write_char(c)
+      i += 1
+    }
+  }
+  out.push(buf.to_string())
+  out
+}
+
+///|
+fn split_words(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  for c in s {
+    if is_space(c) {
+      if buf.to_string().length() > 0 {
+        out.push(buf.to_string())
+        buf.reset()
+      }
+    } else {
+      buf.write_char(c)
+    }
+  }
+  if buf.to_string().length() > 0 {
+    out.push(buf.to_string())
+  }
+  out
+}
+
+///|
+fn strip_leading_env(tokens : Array[String]) -> Array[String] {
+  let mut i = 0
+  while i < tokens.length() &&
+        tokens[i].contains("=") &&
+        !tokens[i].has_prefix("=") {
+    i += 1
+  }
+  let out : Array[String] = []
+  for j = i; j < tokens.length(); j = j + 1 {
+    out.push(tokens[j])
+  }
+  out
+}
+
+///|
+fn classify_command(cmd : String) -> String? {
+  let mut has_test = false
+  let mut has_build = false
+  for raw_seg in split_segments(cmd) {
+    let mut seg = raw_seg.trim().to_owned()
+    while seg.has_prefix("(") {
+      seg = seg[1:].to_owned()
+    }
+    seg = seg.trim().to_owned()
+    let mut toks = split_words(seg)
+    if toks.length() >= 2 && toks[0] == "time" {
+      let rest : Array[String] = []
+      for j = 1; j < toks.length(); j = j + 1 {
+        rest.push(toks[j])
+      }
+      toks = rest
+    } else if toks.length() >= 3 && toks[0] == "timeout" {
+      let rest : Array[String] = []
+      for j = 2; j < toks.length(); j = j + 1 {
+        rest.push(toks[j])
+      }
+      toks = rest
+    }
+    toks = strip_leading_env(toks)
+    if toks.is_empty() {
+      continue
+    }
+    let t0 = toks[0]
+    let is_test = if (t0 == "python" || t0 == "python3") && toks.length() >= 2 {
+      toks[1].has_suffix("run_tests.py")
+    } else {
+      t0.has_suffix("run_tests.py")
+    }
+    if is_test {
+      has_test = true
+    } else if t0 == "rustc" {
+      has_build = true
+    } else if (t0 == "cargo" || t0 == "moon") && toks.length() >= 2 {
+      let sub = toks[1]
+      if sub == "build" || sub == "check" || sub == "run" || sub == "test" {
+        has_build = true
+      }
+    }
+  }
+  if has_test {
+    Some("test")
+  } else if has_build {
+    Some("build")
+  } else {
+    None
+  }
+}
+
+///|
+fn has_build_fail(out : String) -> Bool {
+  if out.contains("could not compile") ||
+    out.contains("failed when checking") ||
+    out.contains("failed when building") {
+    return true
+  }
+  for line_view in out.split("\n") {
+    let line = line_view.to_owned()
+    let trimmed = line.trim_start().to_owned()
+    if trimmed.has_prefix("error: ") {
+      return true
+    }
+    if trimmed.has_prefix("error[E") {
+      let chars = trimmed.to_array()
+      let mut i = 7
+      while i < chars.length() && is_digit(chars[i]) {
+        i += 1
+      }
+      if i > 7 &&
+        i + 2 < chars.length() &&
+        chars[i] == ']' &&
+        chars[i + 1] == ':' &&
+        chars[i + 2] == ' ' {
+        return true
+      }
+    }
+    // Error: [dddd]
+    let chars = line.to_array()
+    let n = chars.length()
+    for i = 0; i + 12 < n; i = i + 1 {
+      if chars[i] == 'E' &&
+        chars[i + 1] == 'r' &&
+        chars[i + 2] == 'r' &&
+        chars[i + 3] == 'o' &&
+        chars[i + 4] == 'r' &&
+        chars[i + 5] == ':' &&
+        chars[i + 6] == ' ' &&
+        chars[i + 7] == '[' &&
+        is_digit(chars[i + 8]) &&
+        is_digit(chars[i + 9]) &&
+        is_digit(chars[i + 10]) &&
+        is_digit(chars[i + 11]) &&
+        chars[i + 12] == ']' {
+        return true
+      }
+    }
+    // \b[1-9]\d* errors?\b
+    for i = 0; i < n; i = i + 1 {
+      if chars[i] >= '1' &&
+        chars[i] <= '9' &&
+        (i == 0 || !is_word_char(chars[i - 1])) {
+        let mut j = i + 1
+        while j < n && is_digit(chars[j]) {
+          j += 1
+        }
+        if j + 6 <= n &&
+          chars[j] == ' ' &&
+          chars[j + 1] == 'e' &&
+          chars[j + 2] == 'r' &&
+          chars[j + 3] == 'r' &&
+          chars[j + 4] == 'o' &&
+          chars[j + 5] == 'r' {
+          let after = if j + 6 < n && chars[j + 6] == 's' {
+            j + 7
+          } else {
+            j + 6
+          }
+          if after >= n || !is_word_char(chars[after]) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+///|
+fn has_line_prefix(s : String, prefix : String) -> Bool {
+  for line_view in s.split("\n") {
+    if line_view.has_prefix(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn collapse_ws_head(s : String, limit : Int32) -> String {
+  let out = StringBuilder()
+  let mut in_ws = true
+  let mut count = 0
+  for c in s {
+    if is_space(c) {
+      if !in_ws {
+        in_ws = true
+      }
+    } else {
+      if in_ws && count > 0 {
+        if count >= limit {
+          break
+        }
+        out.write_char(' ')
+        count += 1
+      }
+      if count >= limit {
+        break
+      }
+      out.write_char(c)
+      count += 1
+      in_ws = false
+    }
+  }
+  out.to_string()
+}
+
+///|
+async fn read_transcript_text(path : String) -> String {
+  if path.has_suffix(".gz") {
+    let r = @process.run("gzip", ["-dc", path], stdout=Collect)
+    @utf8.decode_lossy(r.stdout_binary())
+  } else {
+    @utf8.decode_lossy(@fs.read_binary(path))
+  }
+}
+
+///|
+struct PeekSummary {
+  api_calls : Int32
+  output_tokens : Int64
+  total_input : Int64
+  max_ctx : Int64
+  builds : Int32
+  build_fails : Int32
+  test_runs : Int32
+  complete : Bool
+  last_action : String
+}
+
+///|
+fn parse_session(text : String) -> PeekSummary {
+  let calls : Map[String, Map[String, Json]] = Map([])
+  let tool_uses : Map[String, (String, String)] = Map([])
+  let mut builds = 0
+  let mut build_fails = 0
+  let mut test_runs = 0
+  let mut result_usage : Map[String, Json]? = None
+  let mut complete = false
+  let mut last = ""
+  for line_view in text.split("\n") {
+    if line_view.trim().length() == 0 {
+      continue
+    }
+    let ev_json = @json.parse(line_view) catch { _ => continue }
+    let ev = match ev_json {
+      Object(m) => m
+      _ => continue
+    }
+    let t = j_str(ev, "type")
+    if t == "assistant" {
+      match ev.get("message") {
+        Some(Object(msg)) => {
+          let mid = j_str(msg, "id")
+          match msg.get("usage") {
+            Some(Object(u)) if mid.length() > 0 => calls[mid] = u
+            _ => ()
+          }
+          match msg.get("content") {
+            Some(Array(items)) =>
+              for item in items {
+                match item {
+                  Object(c) if j_str(c, "type") == "tool_use" => {
+                    let cid = j_str(c, "id")
+                    let cname = j_str(c, "name")
+                    let mut cmd = ""
+                    let mut detail = ""
+                    match c.get("input") {
+                      Some(Object(inp)) => {
+                        cmd = j_str(inp, "command")
+                        let fp = j_str(inp, "file_path")
+                        detail = if cmd.length() > 0 { cmd } else { fp }
+                      }
+                      _ => ()
+                    }
+                    tool_uses[cid] = (cname, cmd)
+                    last = "\{cname}: \{collapse_ws_head(detail, 90)}"
+                  }
+                  _ => ()
+                }
+              }
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+    } else if t == "user" {
+      match ev.get("message") {
+        Some(Object(msg)) =>
+          match msg.get("content") {
+            Some(Array(items)) =>
+              for item in items {
+                match item {
+                  Object(c) if j_str(c, "type") == "tool_result" => {
+                    let uid = j_str(c, "tool_use_id")
+                    match tool_uses.get(uid) {
+                      Some((uname, cmd)) if uname == "Bash" => {
+                        let out = text_of(c.get("content"))
+                        match classify_command(cmd) {
+                          Some("test") => {
+                            test_runs += 1
+                            builds += 1
+                            if has_line_prefix(out, "BUILD FAILED") {
+                              build_fails += 1
+                            }
+                          }
+                          Some("build") => {
+                            builds += 1
+                            if has_build_fail(out) {
+                              build_fails += 1
+                            }
+                          }
+                          _ => ()
+                        }
+                      }
+                      _ => ()
+                    }
+                  }
+                  _ => ()
+                }
+              }
+            _ => ()
+          }
+        _ => ()
+      }
+    } else if t == "result" {
+      complete = true
+      match ev.get("usage") {
+        Some(Object(u)) => result_usage = Some(u)
+        _ => ()
+      }
+    }
+  }
+  let mut max_ctx = 0L
+  let mut sum_in = 0L
+  let mut sum_out = 0L
+  for _, u in calls {
+    let tin = j_int(u, "input_tokens") +
+      j_int(u, "cache_creation_input_tokens") +
+      j_int(u, "cache_read_input_tokens")
+    if tin > max_ctx {
+      max_ctx = tin
+    }
+    sum_in += tin
+    sum_out += j_int(u, "output_tokens")
+  }
+  let (total_input, output_tokens) = match result_usage {
+    Some(u) =>
+      (
+        j_int(u, "input_tokens") +
+        j_int(u, "cache_creation_input_tokens") +
+        j_int(u, "cache_read_input_tokens"),
+        j_int(u, "output_tokens"),
+      )
+    None => (sum_in, sum_out)
+  }
+  {
+    api_calls: calls.length(),
+    output_tokens,
+    total_input,
+    max_ctx,
+    builds,
+    build_fails,
+    test_runs,
+    complete,
+    last_action: last,
+  }
+}
+
+///|
+fn main {
+  let config = match @json.parse(@fs.read_text("harness/config.json")) {
+    Object(m) => m
+    _ => abort("invalid harness/config.json")
+  }
+  let mut runs = expand_home(
+    @env.get_env_var("MINISQL_RUNS_DIR").unwrap_or(j_str(config, "runs_dir")),
+  )
+  let names : Array[String] = []
+  let args = @env.args()
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--runs-dir" =>
+        if i + 1 < args.length() {
+          runs = expand_home(args[i + 1])
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run harness/peek.mbtx -- [--runs-dir DIR] [TRIAL_DIR_NAME ...]",
+        )
+        return
+      }
+      arg => names.push(arg)
+    }
+    i += 1
+  }
+  if names.is_empty() {
+    if !@fs.exists(runs) {
+      println("runs dir not found: \{runs}")
+      return
+    }
+    let entries = @fs.readdir(runs)
+    entries.sort_by(fn(a, b) { a.lexical_compare(b) })
+    for e in entries {
+      names.push(e)
+    }
+  }
+  for name in names {
+    let rec_repo = "\{runs}/\{name}"
+    if !@fs.exists(rec_repo) || @fs.kind(rec_repo) != Directory {
+      continue
+    }
+    let rec_live = "\{rec_repo}/records"
+    let rec = if @fs.exists(rec_live) && @fs.kind(rec_live) == Directory {
+      rec_live
+    } else {
+      rec_repo
+    }
+    let mdirs = @fs.readdir(rec)
+    mdirs.sort_by(fn(a, b) { a.lexical_compare(b) })
+    let sessions : Array[(Int64, String, String)] = []
+    for md in mdirs {
+      if !md.has_prefix("m") {
+        continue
+      }
+      let mpath = "\{rec}/\{md}"
+      if @fs.kind(mpath) != Directory {
+        continue
+      }
+      let files = @fs.readdir(mpath)
+      files.sort_by(fn(a, b) { a.lexical_compare(b) })
+      for f in files {
+        if f.has_prefix("session-") &&
+          (f.has_suffix(".jsonl") || f.has_suffix(".jsonl.gz")) {
+          let full = "\{mpath}/\{f}"
+          let rel = "\{md}/\{f}"
+          let mt = @fs.mtime(full).msec()
+          sessions.push((mt, rel, full))
+        }
+      }
+    }
+    if sessions.is_empty() {
+      continue
+    }
+    sessions.sort_by(fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 {
+        c
+      } else {
+        a.1.lexical_compare(b.1)
+      }
+    })
+    let (_, rel, cur) = sessions[sessions.length() - 1]
+    let s = parse_session(read_transcript_text(cur))
+    let status = if s.complete { "finished" } else { "running" }
+    println(
+      "\{name} \{rel} [\{status}]  calls=\{s.api_calls} out=\{add_commas(s.output_tokens)} in=\{add_commas(s.total_input)} ctx=\{add_commas(s.max_ctx)} builds=\{s.builds} fails=\{s.build_fails} tests=\{s.test_runs}",
+    )
+    println("    last: \{s.last_action}")
+  }
+}

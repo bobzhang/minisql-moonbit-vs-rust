@@ -1,0 +1,1145 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/math",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Aggregate trial records into CSV and a Markdown report.
+///
+/// Usage: moon run harness/report.mbtx -- [--runs-dir DIR] [--out results/]
+fn expand_home(p : String) -> String {
+  if p.has_prefix("~/") {
+    match @env.get_env_var("HOME") {
+      Some(home) => "\{home}\{p[1:]}"
+      None => p
+    }
+  } else if p == "~" {
+    @env.get_env_var("HOME").unwrap_or(p)
+  } else {
+    p
+  }
+}
+
+///|
+fn j_obj(j : Json) -> Map[String, Json] {
+  match j {
+    Object(m) => m
+    _ => abort("expected JSON object")
+  }
+}
+
+///|
+fn j_arr(j : Json) -> Array[Json] {
+  match j {
+    Array(a) => a
+    _ => []
+  }
+}
+
+///|
+fn j_str(m : Map[String, Json], k : String) -> String {
+  match m.get(k) {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+fn j_num(m : Map[String, Json], k : String) -> Double {
+  match m.get(k) {
+    Some(Number(n, ..)) => n
+    _ => 0.0
+  }
+}
+
+///|
+fn j_num_opt(m : Map[String, Json], k : String) -> Double? {
+  match m.get(k) {
+    Some(Number(n, ..)) => Some(n)
+    _ => None
+  }
+}
+
+///|
+fn j_int(m : Map[String, Json], k : String) -> Int64 {
+  j_num(m, k).to_int64()
+}
+
+///|
+fn j_bool(m : Map[String, Json], k : String) -> Bool {
+  match m.get(k) {
+    Some(True) => true
+    _ => false
+  }
+}
+
+///|
+struct MilestoneRow {
+  arm : String
+  trial : Int32
+  milestone : Int32
+  sessions : Int32
+  nudges : Int64
+  rate_limit_interruptions : Int32
+  input_tokens : Int64
+  cache_creation_input_tokens : Int64
+  cache_read_input_tokens : Int64
+  output_tokens : Int64
+  cost_usd : Double
+  num_turns : Int64
+  wall_seconds : Double
+  api_calls : Int64
+  build_attempts : Int64
+  build_failures : Int64
+  test_runs : Int64
+  compactions : Int64
+  total_input_tokens : Int64
+  green_input_tokens : Int64
+  green_api_calls : Int64
+  reached_green : Bool
+  max_context_tokens : Int64
+  visible_passed : Int64
+  visible_total : Int64
+  visible_rate : Double?
+  visible_this_rate : Double?
+  hidden_passed : Int64
+  hidden_total : Int64
+  hidden_rate : Double?
+  hidden_this_rate : Double?
+  src_tokens : Int64?
+  src_code_lines : Int64
+  src_bytes : Int64
+  src_files : Int64
+  test_code_lines : Int64
+  lines_added : Int64
+  lines_deleted : Int64
+  compliance_ok : Bool
+}
+
+///|
+struct TrialRow {
+  arm : String
+  trial : Int32
+  mut milestones_done : Int32
+  mut input_tokens : Int64
+  mut cache_creation_input_tokens : Int64
+  mut cache_read_input_tokens : Int64
+  mut output_tokens : Int64
+  mut cost_usd : Double
+  mut num_turns : Int64
+  mut wall_seconds : Double
+  mut api_calls : Int64
+  mut build_attempts : Int64
+  mut build_failures : Int64
+  mut test_runs : Int64
+  mut compactions : Int64
+  mut total_input_tokens : Int64
+  mut nudges : Int64
+  mut rate_limit_interruptions : Int64
+  mut green_input_tokens : Int64
+  mut green_api_calls : Int64
+  mut last_milestone : Int32
+  mut hidden_passed : Int64
+  mut hidden_total : Int64
+  mut hidden_rate : Double?
+  mut visible_rate : Double?
+  mut src_tokens : Int64?
+  mut src_code_lines : Int64
+  mut src_bytes : Int64
+  mut src_files : Int64
+  mut compliance_ok : Bool
+  mut primer_overhead_tokens : Int64
+  mut total_input_excl_primer : Int64
+  mut build_failure_rate : Double?
+  mut output_tokens_per_hidden_pass : Int64?
+  mut cost_per_hidden_pass : Double?
+  mut output_per_src_token : Double?
+}
+
+///|
+fn round_half_even(x : Double) -> Int64 {
+  let f = @math.floor(x)
+  let diff = x - f
+  if diff < 0.5 {
+    f.to_int64()
+  } else if diff > 0.5 {
+    (f + 1.0).to_int64()
+  } else {
+    let fi = f.to_int64()
+    if fi % 2L == 0L {
+      fi
+    } else {
+      fi + 1L
+    }
+  }
+}
+
+///|
+fn round_to(x : Double, digits : Int32) -> Double {
+  let mut scale = 1.0
+  for _i = 0; _i < digits; _i = _i + 1 {
+    scale *= 10.0
+  }
+  round_half_even(x * scale).to_double() / scale
+}
+
+///|
+fn add_commas(digits : String) -> String {
+  let chars = digits.to_array()
+  let n = chars.length()
+  let out = StringBuilder()
+  for i = 0; i < n; i = i + 1 {
+    if i > 0 && (n - i) % 3 == 0 {
+      out.write_char(',')
+    }
+    out.write_char(chars[i])
+  }
+  out.to_string()
+}
+
+///|
+fn fmt_fixed(x : Double, digits : Int32, commas~ : Bool = false) -> String {
+  let neg = x < 0.0
+  let ax = if neg { -x } else { x }
+  let mut scale = 1.0
+  let mut iscale = 1L
+  for _i = 0; _i < digits; _i = _i + 1 {
+    scale *= 10.0
+    iscale *= 10L
+  }
+  let scaled = round_half_even(ax * scale)
+  let int_part = scaled / iscale
+  let frac_part = scaled % iscale
+  let int_str = if commas {
+    add_commas(int_part.to_string())
+  } else {
+    int_part.to_string()
+  }
+  let sign = if neg && scaled != 0L { "-" } else { "" }
+  if digits == 0 {
+    "\{sign}\{int_str}"
+  } else {
+    let frac_raw = frac_part.to_string()
+    let pad = StringBuilder()
+    for _i = frac_raw.length(); _i < digits; _i = _i + 1 {
+      pad.write_char('0')
+    }
+    pad.write_string(frac_raw)
+    "\{sign}\{int_str}.\{pad.to_string()}"
+  }
+}
+
+///|
+fn fmt_val(x : Double?, digits : Int32) -> String {
+  match x {
+    None => "–"
+    Some(v) => fmt_fixed(v, digits, commas=true)
+  }
+}
+
+///|
+/// Format mean matching Python's `fmt(st.mean(vals), digits)` where exact-integer
+/// means of integer series are `int` (no decimal places) while floats keep `digits`.
+fn fmt_mean_val(x : Double?, digits : Int32, exact_int_mean : Bool) -> String {
+  match x {
+    None => "–"
+    Some(v) =>
+      if exact_int_mean {
+        fmt_fixed(v, 0, commas=true)
+      } else {
+        fmt_fixed(v, digits, commas=true)
+      }
+  }
+}
+
+///|
+fn is_exact_int_mean(vals : Array[Double]) -> Bool {
+  if vals.is_empty() {
+    return false
+  }
+  let mut sum = 0L
+  for v in vals {
+    let iv = v.to_int64()
+    if iv.to_double() != v {
+      return false
+    }
+    sum += iv
+  }
+  sum % vals.length().to_int64() == 0L
+}
+
+///|
+fn mean_sd(vals : Array[Double]) -> (Double?, Double?) {
+  if vals.is_empty() {
+    return (None, None)
+  }
+  let mut s = 0.0
+  for v in vals {
+    s += v
+  }
+  let mu = s / vals.length().to_double()
+  if vals.length() <= 1 {
+    return (Some(mu), Some(0.0))
+  }
+  let mut sq = 0.0
+  for v in vals {
+    let d = v - mu
+    sq += d * d
+  }
+  (Some(mu), Some((sq / (vals.length() - 1).to_double()).sqrt()))
+}
+
+///|
+fn pad2(n : Int32) -> String {
+  if n < 10 {
+    "0\{n}"
+  } else {
+    "\{n}"
+  }
+}
+
+///|
+fn fmt_py_bool(b : Bool) -> String {
+  if b {
+    "True"
+  } else {
+    "False"
+  }
+}
+
+///|
+fn fmt_opt_double(x : Double?) -> String {
+  match x {
+    None => ""
+    Some(v) => {
+      let s = v.to_string()
+      if s.contains(".") || s.contains("e") || s.contains("E") {
+        s
+      } else {
+        "\{s}.0"
+      }
+    }
+  }
+}
+
+///|
+fn fmt_opt_int64(x : Int64?) -> String {
+  match x {
+    None => ""
+    Some(v) => v.to_string()
+  }
+}
+
+///|
+async fn load_trials(runs : String) -> Array[Map[String, Json]] {
+  let trials : Array[Map[String, Json]] = []
+  let entries = @fs.readdir(runs)
+  entries.sort_by(fn(a, b) { a.lexical_compare(b) })
+  for d in entries {
+    let dir_path = "\{runs}/\{d}"
+    if @fs.kind(dir_path) != Directory {
+      continue
+    }
+    let rec_dir = "\{dir_path}/records"
+    let p1 = "\{rec_dir}/state.json"
+    let p2 = "\{dir_path}/state.json"
+    if @fs.exists(rec_dir) && @fs.kind(rec_dir) == Directory && @fs.exists(p1) {
+      trials.push(j_obj(@json.parse(@fs.read_text(p1))))
+    } else if @fs.exists(p2) {
+      trials.push(j_obj(@json.parse(@fs.read_text(p2))))
+    }
+  }
+  trials
+}
+
+///|
+fn build_milestone_rows(
+  trials : Array[Map[String, Json]],
+) -> Array[MilestoneRow] {
+  let rows : Array[MilestoneRow] = []
+  for t in trials {
+    let arm = j_str(t, "arm")
+    let trial = j_int(t, "trial").to_int()
+    let ms_map = j_obj(t["milestones"])
+    let keys : Array[(Int32, String)] = []
+    for k, _ in ms_map {
+      let n = @string.parse_int(k) catch { _ => continue }
+      keys.push((n, k))
+    }
+    keys.sort_by(fn(a, b) { a.0.compare(b.0) })
+    for pair in keys {
+      let (n, k) = pair
+      let ms = j_obj(ms_map[k])
+      if !j_bool(ms, "done") {
+        continue
+      }
+      let sessions_json = j_arr(ms["sessions"])
+      let sessions : Array[Map[String, Json]] = []
+      for s in sessions_json {
+        sessions.push(j_obj(s))
+      }
+      let mut rate_limits = 0
+      let mut input_tokens = 0L
+      let mut cache_create = 0L
+      let mut cache_read = 0L
+      let mut output_tokens = 0L
+      let mut cost_usd = 0.0
+      let mut num_turns = 0L
+      let mut wall_seconds = 0.0
+      let mut api_calls = 0L
+      let mut build_attempts = 0L
+      let mut build_failures = 0L
+      let mut test_runs = 0L
+      let mut compactions = 0L
+      let mut max_ctx = 0L
+      for s in sessions {
+        if j_bool(s, "rate_limited") {
+          rate_limits += 1
+        }
+        input_tokens += j_int(s, "input_tokens")
+        cache_create += j_int(s, "cache_creation_input_tokens")
+        cache_read += j_int(s, "cache_read_input_tokens")
+        output_tokens += j_int(s, "output_tokens")
+        cost_usd += j_num(s, "cost_usd")
+        num_turns += j_int(s, "num_turns")
+        wall_seconds += j_num(s, "wall_seconds")
+        api_calls += j_int(s, "api_calls")
+        build_attempts += j_int(s, "build_attempts")
+        build_failures += j_int(s, "build_failures")
+        test_runs += j_int(s, "test_runs")
+        compactions += j_int(s, "compactions")
+        let ctx = j_int(s, "max_context_tokens")
+        if ctx > max_ctx {
+          max_ctx = ctx
+        }
+      }
+      let total_input = input_tokens + cache_create + cache_read
+      let mut green_input = 0L
+      let mut green_calls = 0L
+      let mut reached_green = false
+      for s in sessions {
+        match j_num_opt(s, "green_input_tokens") {
+          Some(gi) => {
+            green_input += gi.to_int64()
+            green_calls += j_int(s, "green_api_calls")
+            reached_green = true
+            break
+          }
+          None => {
+            green_input += j_int(s, "input_tokens") +
+              j_int(s, "cache_read_input_tokens") +
+              j_int(s, "cache_creation_input_tokens")
+            green_calls += j_int(s, "api_calls")
+          }
+        }
+      }
+      let ev = j_obj(ms["eval"])
+      let vis = j_obj(ev["visible"])
+      let hid = j_obj(ev["hidden"])
+      let m_key = "m\{pad2(n)}"
+      let vis_p = j_int(vis, "passed")
+      let vis_t = j_int(vis, "total")
+      let vis_rate = if vis_t > 0L {
+        Some(round_to(vis_p.to_double() / vis_t.to_double(), 4))
+      } else {
+        None
+      }
+      let vis_pm = j_obj(vis["per_milestone"])
+      let vis_this_rate = match vis_pm.get(m_key) {
+        Some(Array(a)) if a.length() >= 2 => {
+          let p0 = match a[0] {
+            Number(v, ..) => v
+            _ => 0.0
+          }
+          let p1 = match a[1] {
+            Number(v, ..) => v
+            _ => 0.0
+          }
+          if p1 > 0.0 {
+            Some(round_to(p0 / p1, 4))
+          } else {
+            None
+          }
+        }
+        _ => None
+      }
+      let hid_p = j_int(hid, "passed")
+      let hid_t = j_int(hid, "total")
+      let hid_rate = if hid_t > 0L {
+        Some(round_to(hid_p.to_double() / hid_t.to_double(), 4))
+      } else {
+        None
+      }
+      let hid_pm = j_obj(hid["per_milestone"])
+      let hid_this_rate = match hid_pm.get(m_key) {
+        Some(Array(a)) if a.length() >= 2 => {
+          let p0 = match a[0] {
+            Number(v, ..) => v
+            _ => 0.0
+          }
+          let p1 = match a[1] {
+            Number(v, ..) => v
+            _ => 0.0
+          }
+          if p1 > 0.0 {
+            Some(round_to(p0 / p1, 4))
+          } else {
+            None
+          }
+        }
+        _ => None
+      }
+      let ct = j_obj(ms["code_totals"])
+      let main_ct = j_obj(ct["main"])
+      let test_ct = j_obj(ct["test"])
+      let churn = j_obj(ms["churn"])
+      let comp = j_obj(ev["compliance"])
+      rows.push({
+        arm,
+        trial,
+        milestone: n,
+        sessions: sessions.length(),
+        nudges: j_int(ms, "nudges"),
+        rate_limit_interruptions: rate_limits,
+        input_tokens,
+        cache_creation_input_tokens: cache_create,
+        cache_read_input_tokens: cache_read,
+        output_tokens,
+        cost_usd,
+        num_turns,
+        wall_seconds,
+        api_calls,
+        build_attempts,
+        build_failures,
+        test_runs,
+        compactions,
+        total_input_tokens: total_input,
+        green_input_tokens: green_input,
+        green_api_calls: green_calls,
+        reached_green,
+        max_context_tokens: max_ctx,
+        visible_passed: vis_p,
+        visible_total: vis_t,
+        visible_rate: vis_rate,
+        visible_this_rate: vis_this_rate,
+        hidden_passed: hid_p,
+        hidden_total: hid_t,
+        hidden_rate: hid_rate,
+        hidden_this_rate: hid_this_rate,
+        src_tokens: match j_num_opt(main_ct, "tokens") {
+          Some(v) => Some(v.to_int64())
+          None => None
+        },
+        src_code_lines: j_int(main_ct, "code"),
+        src_bytes: j_int(main_ct, "bytes"),
+        src_files: j_int(main_ct, "n_files"),
+        test_code_lines: j_int(test_ct, "code"),
+        lines_added: j_int(churn, "lines_added"),
+        lines_deleted: j_int(churn, "lines_deleted"),
+        compliance_ok: j_bool(comp, "ok"),
+      })
+    }
+  }
+  rows
+}
+
+///|
+fn build_trial_rows(
+  rows : Array[MilestoneRow],
+  trials : Array[Map[String, Json]],
+) -> Array[TrialRow] {
+  let primer_tokens : Map[String, Int64] = Map([])
+  for t in trials {
+    let key = "\{j_str(t, "arm")}:\{j_int(t, "trial")}"
+    primer_tokens[key] = j_int(t, "primer_tokens")
+  }
+  let by_key : Map[String, TrialRow] = Map([])
+  for r in rows {
+    let key = "\{r.arm}:\{r.trial}"
+    let tr = match by_key.get(key) {
+      Some(existing) => existing
+      None => {
+        let fresh : TrialRow = {
+          arm: r.arm,
+          trial: r.trial,
+          milestones_done: 0,
+          input_tokens: 0L,
+          cache_creation_input_tokens: 0L,
+          cache_read_input_tokens: 0L,
+          output_tokens: 0L,
+          cost_usd: 0.0,
+          num_turns: 0L,
+          wall_seconds: 0.0,
+          api_calls: 0L,
+          build_attempts: 0L,
+          build_failures: 0L,
+          test_runs: 0L,
+          compactions: 0L,
+          total_input_tokens: 0L,
+          nudges: 0L,
+          rate_limit_interruptions: 0L,
+          green_input_tokens: 0L,
+          green_api_calls: 0L,
+          last_milestone: 0,
+          hidden_passed: 0L,
+          hidden_total: 0L,
+          hidden_rate: None,
+          visible_rate: None,
+          src_tokens: None,
+          src_code_lines: 0L,
+          src_bytes: 0L,
+          src_files: 0L,
+          compliance_ok: true,
+          primer_overhead_tokens: 0L,
+          total_input_excl_primer: 0L,
+          build_failure_rate: None,
+          output_tokens_per_hidden_pass: None,
+          cost_per_hidden_pass: None,
+          output_per_src_token: None,
+        }
+        by_key[key] = fresh
+        fresh
+      }
+    }
+    tr.milestones_done += 1
+    tr.input_tokens += r.input_tokens
+    tr.cache_creation_input_tokens += r.cache_creation_input_tokens
+    tr.cache_read_input_tokens += r.cache_read_input_tokens
+    tr.output_tokens += r.output_tokens
+    tr.cost_usd += r.cost_usd
+    tr.num_turns += r.num_turns
+    tr.wall_seconds += r.wall_seconds
+    tr.api_calls += r.api_calls
+    tr.build_attempts += r.build_attempts
+    tr.build_failures += r.build_failures
+    tr.test_runs += r.test_runs
+    tr.compactions += r.compactions
+    tr.total_input_tokens += r.total_input_tokens
+    tr.nudges += r.nudges
+    tr.rate_limit_interruptions += r.rate_limit_interruptions.to_int64()
+    tr.green_input_tokens += r.green_input_tokens
+    tr.green_api_calls += r.green_api_calls
+    if r.milestone >= tr.last_milestone {
+      tr.last_milestone = r.milestone
+      tr.hidden_passed = r.hidden_passed
+      tr.hidden_total = r.hidden_total
+      tr.hidden_rate = r.hidden_rate
+      tr.visible_rate = r.visible_rate
+      tr.src_tokens = r.src_tokens
+      tr.src_code_lines = r.src_code_lines
+      tr.src_bytes = r.src_bytes
+      tr.src_files = r.src_files
+      tr.compliance_ok = r.compliance_ok
+    }
+  }
+  let out : Array[TrialRow] = []
+  for key, tr in by_key {
+    let pt = primer_tokens.get(key).unwrap_or(0L)
+    tr.primer_overhead_tokens = pt * tr.api_calls
+    tr.total_input_excl_primer = tr.total_input_tokens -
+      tr.primer_overhead_tokens
+    tr.build_failure_rate = if tr.build_attempts > 0L {
+      Some(
+        round_to(
+          tr.build_failures.to_double() / tr.build_attempts.to_double(),
+          3,
+        ),
+      )
+    } else {
+      None
+    }
+    tr.output_tokens_per_hidden_pass = if tr.hidden_passed > 0L {
+      Some(
+        round_half_even(
+          tr.output_tokens.to_double() / tr.hidden_passed.to_double(),
+        ),
+      )
+    } else {
+      None
+    }
+    tr.cost_per_hidden_pass = if tr.hidden_passed > 0L {
+      Some(round_to(tr.cost_usd / tr.hidden_passed.to_double(), 3))
+    } else {
+      None
+    }
+    tr.output_per_src_token = match tr.src_tokens {
+      Some(st) if st > 0L =>
+        Some(round_to(tr.output_tokens.to_double() / st.to_double(), 2))
+      _ => None
+    }
+    out.push(tr)
+  }
+  out.sort_by(fn(a, b) {
+    let c = a.arm.lexical_compare(b.arm)
+    if c != 0 {
+      c
+    } else {
+      a.trial.compare(b.trial)
+    }
+  })
+  out
+}
+
+///|
+async fn write_milestones_csv(
+  path : String,
+  rows : Array[MilestoneRow],
+) -> Unit {
+  if rows.is_empty() {
+    return
+  }
+  let out = StringBuilder()
+  out.write_string(
+    "arm,trial,milestone,sessions,nudges,rate_limit_interruptions,input_tokens,cache_creation_input_tokens,cache_read_input_tokens,output_tokens,cost_usd,num_turns,wall_seconds,api_calls,build_attempts,build_failures,test_runs,compactions,total_input_tokens,green_input_tokens,green_api_calls,reached_green,max_context_tokens,visible_passed,visible_total,visible_rate,visible_this_rate,hidden_passed,hidden_total,hidden_rate,hidden_this_rate,src_tokens,src_code_lines,src_bytes,src_files,test_code_lines,lines_added,lines_deleted,compliance_ok\r\n",
+  )
+  for r in rows {
+    let fields = [
+      r.arm,
+      r.trial.to_string(),
+      r.milestone.to_string(),
+      r.sessions.to_string(),
+      r.nudges.to_string(),
+      r.rate_limit_interruptions.to_string(),
+      r.input_tokens.to_string(),
+      r.cache_creation_input_tokens.to_string(),
+      r.cache_read_input_tokens.to_string(),
+      r.output_tokens.to_string(),
+      fmt_opt_double(Some(r.cost_usd)),
+      r.num_turns.to_string(),
+      fmt_opt_double(Some(r.wall_seconds)),
+      r.api_calls.to_string(),
+      r.build_attempts.to_string(),
+      r.build_failures.to_string(),
+      r.test_runs.to_string(),
+      r.compactions.to_string(),
+      r.total_input_tokens.to_string(),
+      r.green_input_tokens.to_string(),
+      r.green_api_calls.to_string(),
+      fmt_py_bool(r.reached_green),
+      r.max_context_tokens.to_string(),
+      r.visible_passed.to_string(),
+      r.visible_total.to_string(),
+      fmt_opt_double(r.visible_rate),
+      fmt_opt_double(r.visible_this_rate),
+      r.hidden_passed.to_string(),
+      r.hidden_total.to_string(),
+      fmt_opt_double(r.hidden_rate),
+      fmt_opt_double(r.hidden_this_rate),
+      fmt_opt_int64(r.src_tokens),
+      r.src_code_lines.to_string(),
+      r.src_bytes.to_string(),
+      r.src_files.to_string(),
+      r.test_code_lines.to_string(),
+      r.lines_added.to_string(),
+      r.lines_deleted.to_string(),
+      fmt_py_bool(r.compliance_ok),
+    ]
+    out.write_string(fields.join(","))
+    out.write_string("\r\n")
+  }
+  @fs.write_text(path, out.to_string(), create_mode=CreateOrTruncate)
+}
+
+///|
+async fn write_trials_csv(path : String, rows : Array[TrialRow]) -> Unit {
+  if rows.is_empty() {
+    return
+  }
+  let out = StringBuilder()
+  out.write_string(
+    "arm,trial,milestones_done,input_tokens,cache_creation_input_tokens,cache_read_input_tokens,output_tokens,cost_usd,num_turns,wall_seconds,api_calls,build_attempts,build_failures,test_runs,compactions,total_input_tokens,nudges,rate_limit_interruptions,green_input_tokens,green_api_calls,last_milestone,hidden_passed,hidden_total,hidden_rate,visible_rate,src_tokens,src_code_lines,src_bytes,src_files,compliance_ok,primer_overhead_tokens,total_input_excl_primer,build_failure_rate,output_tokens_per_hidden_pass,cost_per_hidden_pass,output_per_src_token\r\n",
+  )
+  for t in rows {
+    let fields = [
+      t.arm,
+      t.trial.to_string(),
+      t.milestones_done.to_string(),
+      t.input_tokens.to_string(),
+      t.cache_creation_input_tokens.to_string(),
+      t.cache_read_input_tokens.to_string(),
+      t.output_tokens.to_string(),
+      fmt_opt_double(Some(t.cost_usd)),
+      t.num_turns.to_string(),
+      fmt_opt_double(Some(t.wall_seconds)),
+      t.api_calls.to_string(),
+      t.build_attempts.to_string(),
+      t.build_failures.to_string(),
+      t.test_runs.to_string(),
+      t.compactions.to_string(),
+      t.total_input_tokens.to_string(),
+      t.nudges.to_string(),
+      t.rate_limit_interruptions.to_string(),
+      t.green_input_tokens.to_string(),
+      t.green_api_calls.to_string(),
+      t.last_milestone.to_string(),
+      t.hidden_passed.to_string(),
+      t.hidden_total.to_string(),
+      fmt_opt_double(t.hidden_rate),
+      fmt_opt_double(t.visible_rate),
+      fmt_opt_int64(t.src_tokens),
+      t.src_code_lines.to_string(),
+      t.src_bytes.to_string(),
+      t.src_files.to_string(),
+      fmt_py_bool(t.compliance_ok),
+      t.primer_overhead_tokens.to_string(),
+      t.total_input_excl_primer.to_string(),
+      fmt_opt_double(t.build_failure_rate),
+      fmt_opt_int64(t.output_tokens_per_hidden_pass),
+      fmt_opt_double(t.cost_per_hidden_pass),
+      fmt_opt_double(t.output_per_src_token),
+    ]
+    out.write_string(fields.join(","))
+    out.write_string("\r\n")
+  }
+  @fs.write_text(path, out.to_string(), create_mode=CreateOrTruncate)
+}
+
+///|
+fn render_markdown(
+  trials : Array[Map[String, Json]],
+  rows : Array[MilestoneRow],
+  trows : Array[TrialRow],
+  milestone_nums : Array[Int32],
+) -> String {
+  let arm_set : Map[String, Bool] = Map([])
+  for t in trows {
+    arm_set[t.arm] = true
+  }
+  let arms : Array[String] = []
+  for a, _ in arm_set {
+    arms.push(a)
+  }
+  arms.sort_by(fn(a, b) {
+    let ra = if a == "rust" { 0 } else { 1 }
+    let rb = if b == "rust" { 0 } else { 1 }
+    if ra != rb {
+      ra.compare(rb)
+    } else {
+      a.lexical_compare(b)
+    }
+  })
+
+  let out : Array[String] = ["# minisql token-efficiency results", ""]
+  if !trials.is_empty() {
+    let t0 = trials[0]
+    let counts : Array[String] = []
+    for a in arms {
+      let mut c = 0
+      for t in trows {
+        if t.arm == a {
+          c += 1
+        }
+      }
+      counts.push("\{a}×\{c}")
+    }
+    let count_str = counts.join(", ")
+    out.push(
+      "Model `\{j_str(t0, "model")}`, effort `\{j_str(t0, "effort")}`, \{j_str(t0, "claude_version")}. Trials: \{count_str}.",
+    )
+    out.push("")
+  }
+
+  let metrics_list : Array[(String, (TrialRow) -> Double?, Int32, Bool)] = [
+    ("Output tokens", fn(t) { Some(t.output_tokens.to_double()) }, 0, true),
+    (
+      "Total input tokens (incl. cache)",
+      fn(t) { Some(t.total_input_tokens.to_double()) },
+      0,
+      true,
+    ),
+    (
+      "  cache reads",
+      fn(t) { Some(t.cache_read_input_tokens.to_double()) },
+      0,
+      true,
+    ),
+    (
+      "  cache writes",
+      fn(t) { Some(t.cache_creation_input_tokens.to_double()) },
+      0,
+      true,
+    ),
+    (
+      "  of which primer re-reads",
+      fn(t) { Some(t.primer_overhead_tokens.to_double()) },
+      0,
+      true,
+    ),
+    (
+      "Total input tokens excl. primer",
+      fn(t) { Some(t.total_input_excl_primer.to_double()) },
+      0,
+      true,
+    ),
+    (
+      "Input tokens until first all-green",
+      fn(t) { Some(t.green_input_tokens.to_double()) },
+      0,
+      true,
+    ),
+    (
+      "API calls until first all-green",
+      fn(t) { Some(t.green_api_calls.to_double()) },
+      0,
+      true,
+    ),
+    ("API calls (total)", fn(t) { Some(t.api_calls.to_double()) }, 0, true),
+    ("Est. cost (USD, API prices)", fn(t) { Some(t.cost_usd) }, 2, false),
+    ("Turns", fn(t) { Some(t.num_turns.to_double()) }, 0, true),
+    ("Wall time (h)", fn(t) { Some(t.wall_seconds / 3600.0) }, 2, false),
+    ("Build attempts", fn(t) { Some(t.build_attempts.to_double()) }, 0, true),
+    ("Build failure rate", fn(t) { t.build_failure_rate }, 3, false),
+    ("Nudges", fn(t) { Some(t.nudges.to_double()) }, 1, true),
+    ("Hidden tests passed (final)", fn(t) { t.hidden_rate }, 3, false),
+    ("Visible tests passed (final)", fn(t) { t.visible_rate }, 3, false),
+    (
+      "Source tokens (final, non-test)",
+      fn(t) {
+        match t.src_tokens {
+          Some(v) => Some(v.to_double())
+          None => None
+        }
+      },
+      0,
+      true,
+    ),
+    (
+      "Source code lines (final)",
+      fn(t) { Some(t.src_code_lines.to_double()) },
+      0,
+      true,
+    ),
+    (
+      "Output tokens / hidden pass",
+      fn(t) {
+        match t.output_tokens_per_hidden_pass {
+          Some(v) => Some(v.to_double())
+          None => None
+        }
+      },
+      0,
+      true,
+    ),
+    ("Cost / hidden pass (USD)", fn(t) { t.cost_per_hidden_pass }, 3, false),
+    (
+      "Output tokens / final source token",
+      fn(t) { t.output_per_src_token },
+      2,
+      false,
+    ),
+  ]
+
+  out.push("## Totals per trial (mean ± sd across trials)")
+  out.push("")
+  let ratio_hdr = if arms.length() == 2 {
+    " | ratio \{arms[1]}/\{arms[0]}"
+  } else {
+    ""
+  }
+  out.push("| Metric | \{arms.join(" | ")}\{ratio_hdr} |")
+  let sep = StringBuilder()
+  sep.write_string("|---|")
+  for _ in arms {
+    sep.write_string("---|")
+  }
+  if arms.length() == 2 {
+    sep.write_string("---|")
+  }
+  out.push(sep.to_string())
+
+  for item in metrics_list {
+    let (label, getter, dg, is_int) = item
+    let cells : Array[String] = []
+    let means : Array[Double?] = []
+    for a in arms {
+      let vals : Array[Double] = []
+      for t in trows {
+        if t.arm == a {
+          match getter(t) {
+            Some(v) => vals.push(v)
+            None => ()
+          }
+        }
+      }
+      let (m, sd) = mean_sd(vals)
+      means.push(m)
+      match (m, sd) {
+        (Some(mv), Some(sv)) => {
+          let exact = is_int && is_exact_int_mean(vals)
+          cells.push(
+            "\{fmt_mean_val(Some(mv), dg, exact)} ± \{fmt_val(Some(sv), dg)}",
+          )
+        }
+        _ => cells.push("–")
+      }
+    }
+    let ratio = if arms.length() == 2 {
+      match (means[0], means[1]) {
+        (Some(m0), Some(m1)) if m0 != 0.0 => " | \{fmt_fixed(m1 / m0, 2)}"
+        _ => " | –"
+      }
+    } else {
+      ""
+    }
+    out.push("| \{label} | \{cells.join(" | ")}\{ratio} |")
+  }
+  out.push("")
+
+  out.push("## Per milestone (mean across trials)")
+  out.push("")
+  out.push(
+    "Output tokens, build failures, and pass rate on that milestone's hidden tests.",
+  )
+  out.push("")
+  let m_hdrs : Array[String] = []
+  for a in arms {
+    m_hdrs.push("\{a} out | \{a} build fail | \{a} hidden")
+  }
+  let m_ratio_hdr = if arms.length() == 2 { " | out ratio" } else { "" }
+  out.push("| M | \{m_hdrs.join(" | ")}\{m_ratio_hdr} |")
+  let m_sep = StringBuilder()
+  m_sep.write_string("|---|")
+  for _ in arms {
+    m_sep.write_string("---|---|---|")
+  }
+  if arms.length() == 2 {
+    m_sep.write_string("---|")
+  }
+  out.push(m_sep.to_string())
+
+  for n in milestone_nums {
+    let cells : Array[String] = []
+    let outs : Array[Double?] = []
+    for a in arms {
+      let o_vals : Array[Double] = []
+      let bf_vals : Array[Double] = []
+      let hr_vals : Array[Double] = []
+      for r in rows {
+        if r.arm == a && r.milestone == n {
+          o_vals.push(r.output_tokens.to_double())
+          bf_vals.push(r.build_failures.to_double())
+          match r.hidden_this_rate {
+            Some(v) => hr_vals.push(v)
+            None => ()
+          }
+        }
+      }
+      let (o, _) = mean_sd(o_vals)
+      let (bf, _) = mean_sd(bf_vals)
+      let (hr, _) = mean_sd(hr_vals)
+      outs.push(o)
+      cells.push(fmt_val(o, 0))
+      cells.push(fmt_mean_val(bf, 1, is_exact_int_mean(bf_vals)))
+      match hr {
+        None => cells.push("–")
+        Some(v) => cells.push(fmt_fixed(v, 2))
+      }
+    }
+    let mut any_some = false
+    for o in outs {
+      if o is Some(_) {
+        any_some = true
+      }
+    }
+    if !any_some {
+      continue
+    }
+    let ratio = if arms.length() == 2 {
+      match (outs[0], outs[1]) {
+        (Some(o0), Some(o1)) if o0 != 0.0 => " | \{fmt_fixed(o1 / o0, 2)}"
+        _ => " | –"
+      }
+    } else {
+      ""
+    }
+    out.push("| \{n} | \{cells.join(" | ")}\{ratio} |")
+  }
+  out.push("")
+
+  let issues : Array[String] = []
+  for t in trows {
+    if !t.compliance_ok {
+      issues.push("\{t.arm}-t\{t.trial}")
+    }
+  }
+  if !issues.is_empty() {
+    out.push("## Compliance")
+    out.push("")
+    out.push(
+      "Trials with rule violations in the final snapshot: \{issues.join(", ")}. See records/mNN/eval.json.",
+    )
+    out.push("")
+  }
+  out.join("\n")
+}
+
+///|
+fn main {
+  let config = j_obj(@json.parse(@fs.read_text("harness/config.json")))
+  let default_runs = expand_home(
+    @env.get_env_var("MINISQL_RUNS_DIR").unwrap_or(j_str(config, "runs_dir")),
+  )
+  let mut runs_dir = default_runs
+  let mut out_dir = "results"
+  let args = @env.args()
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--runs-dir" =>
+        if i + 1 < args.length() {
+          runs_dir = expand_home(args[i + 1])
+          i += 1
+        }
+      "--out" =>
+        if i + 1 < args.length() {
+          out_dir = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run harness/report.mbtx -- [--runs-dir DIR] [--out results/]",
+        )
+        return
+      }
+      _ => ()
+    }
+    i += 1
+  }
+  let milestone_nums : Array[Int32] = []
+  for item in j_arr(config["milestones"]) {
+    let pair = j_arr(item)
+    if !pair.is_empty() {
+      match pair[0] {
+        Number(n, ..) => milestone_nums.push(n.to_int())
+        _ => ()
+      }
+    }
+  }
+  let trials = load_trials(runs_dir)
+  let rows = build_milestone_rows(trials)
+  let trows = build_trial_rows(rows, trials)
+  @fs.mkdir(out_dir, recursive=true, allow_existing=true)
+  write_milestones_csv("\{out_dir}/milestones.csv", rows)
+  write_trials_csv("\{out_dir}/trials.csv", trows)
+  let n_ms = milestone_nums.length()
+  let complete : Array[TrialRow] = []
+  for t in trows {
+    if t.milestones_done == n_ms {
+      complete.push(t)
+    }
+  }
+  if complete.length() < trows.length() {
+    let in_prog = trows.length() - complete.length()
+    println(
+      "note: totals use \{complete.length()} complete trials; \{in_prog} in progress appear only in the per-milestone table",
+    )
+  }
+  let md = render_markdown(trials, rows, complete, milestone_nums)
+  @fs.write_text("\{out_dir}/report.md", md, create_mode=CreateOrTruncate)
+  println(md)
+}

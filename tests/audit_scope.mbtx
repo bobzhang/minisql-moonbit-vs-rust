@@ -1,0 +1,678 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Heuristic check that tests only use features of their milestone or earlier.
+///
+/// Scans engine phases (comments and string literals removed) for markers of
+/// features introduced in later milestones (SPEC.md §4) and prints suspects.
+/// It is a lint, not a parser: review each hit by hand.
+struct Phase {
+  runner : String
+  script : String
+}
+
+///|
+fn is_word_char(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+  (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') ||
+  c == '_'
+}
+
+///|
+fn is_space(c : Char) -> Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+///|
+fn is_digit(c : Char) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+///|
+fn parse_directive(line : String) -> (String, String)? {
+  let chars = line.to_array()
+  let n = chars.length()
+  if n < 3 || chars[0] != '-' || chars[1] != '-' {
+    return None
+  }
+  let mut i = 2
+  while i < n && is_space(chars[i]) {
+    i += 1
+  }
+  if i >= n || chars[i] != '@' {
+    return None
+  }
+  i += 1
+  let key_start = i
+  while i < n && is_word_char(chars[i]) {
+    i += 1
+  }
+  if i == key_start {
+    return None
+  }
+  let key = String::from_array(chars[key_start:i])
+  while i < n && is_space(chars[i]) {
+    i += 1
+  }
+  let mut end = n
+  while end > i && is_space(chars[end - 1]) {
+    end -= 1
+  }
+  let arg = String::from_array(chars[i:end])
+  Some((key, arg))
+}
+
+///|
+fn parse_test(content : String) -> Array[Phase] {
+  let phases : Array[Phase] = []
+  let mut cur_runner = "engine"
+  let cur : Array[String] = []
+  let mut started = false
+  for line_view in content.split("\n") {
+    let line = line_view.to_owned()
+    match parse_directive(line) {
+      Some((key, arg)) =>
+        if key == "phase" {
+          if started {
+            phases.push({ runner: cur_runner, script: cur.join("\n"), })
+          }
+          cur_runner = arg
+          cur.clear()
+          started = true
+        } else if key == "db" ||
+          key == "timeout" ||
+          key == "description" ||
+          key == "tags" {
+          continue
+        }
+      None => cur.push(line)
+    }
+  }
+  phases.push({ runner: cur_runner, script: cur.join("\n"), })
+  phases
+}
+
+///|
+fn strip_comments_only(s : String) -> String {
+  let chars = s.to_array()
+  let n = chars.length()
+  let out = StringBuilder()
+  let mut i = 0
+  while i < n {
+    if i + 1 < n && chars[i] == '-' && chars[i + 1] == '-' {
+      i += 2
+      while i < n && chars[i] != '\n' {
+        i += 1
+      }
+    } else if i + 1 < n && chars[i] == '/' && chars[i + 1] == '*' {
+      i += 2
+      while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
+        i += 1
+      }
+      if i + 1 < n {
+        i += 2
+      } else {
+        i = n
+      }
+    } else {
+      out.write_char(chars[i])
+      i += 1
+    }
+  }
+  out.to_string()
+}
+
+///|
+fn split_statements(script : String) -> Array[String] {
+  let chars = script.to_array()
+  let n = chars.length()
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let c = chars[i]
+    if c == '\'' || c == '"' || c == '`' {
+      let mut j = i + 1
+      while j < n {
+        if chars[j] == c {
+          if j + 1 < n && chars[j + 1] == c {
+            j += 2
+            continue
+          }
+          break
+        }
+        j += 1
+      }
+      let end = if j < n { j + 1 } else { n }
+      for k = i; k < end; k = k + 1 {
+        buf.write_char(chars[k])
+      }
+      i = end
+    } else if c == '[' {
+      let mut j = i + 1
+      while j < n && chars[j] != ']' {
+        j += 1
+      }
+      let end = if j < n { j + 1 } else { n }
+      for k = i; k < end; k = k + 1 {
+        buf.write_char(chars[k])
+      }
+      i = end
+    } else if i + 1 < n && c == '-' && chars[i + 1] == '-' {
+      let mut j = i + 2
+      while j < n && chars[j] != '\n' {
+        j += 1
+      }
+      for k = i; k < j; k = k + 1 {
+        buf.write_char(chars[k])
+      }
+      i = j
+    } else if i + 1 < n && c == '/' && chars[i + 1] == '*' {
+      let mut j = i + 2
+      while j + 1 < n && !(chars[j] == '*' && chars[j + 1] == '/') {
+        j += 1
+      }
+      let end = if j + 1 < n { j + 2 } else { n }
+      for k = i; k < end; k = k + 1 {
+        buf.write_char(chars[k])
+      }
+      i = end
+    } else if c == ';' {
+      let s = buf.to_string()
+      buf.reset()
+      if strip_comments_only(s).trim().length() > 0 {
+        out.push(s.trim().to_owned())
+      }
+      i += 1
+    } else {
+      buf.write_char(c)
+      i += 1
+    }
+  }
+  let rem = buf.to_string()
+  if strip_comments_only(rem).trim().length() > 0 {
+    out.push(rem.trim().to_owned())
+  }
+  out
+}
+
+///|
+fn strip_sql(sql : String) -> String {
+  let no_com = strip_comments_only(sql)
+  let chars = no_com.to_array()
+  let n = chars.length()
+  let out = StringBuilder()
+  let mut i = 0
+  while i < n {
+    if chars[i] == '\'' {
+      let mut j = i + 1
+      let mut closed = false
+      while j < n {
+        if chars[j] == '\'' {
+          if j + 1 < n && chars[j + 1] == '\'' {
+            j += 2
+            continue
+          }
+          closed = true
+          break
+        }
+        j += 1
+      }
+      if closed {
+        out.write_string("''")
+        i = j + 1
+      } else {
+        out.write_char('\'')
+        i += 1
+      }
+    } else {
+      out.write_char(chars[i])
+      i += 1
+    }
+  }
+  out.to_string()
+}
+
+///|
+fn skip_ws(chars : Array[Char], start : Int32) -> Int32 {
+  let mut i = start
+  while i < chars.length() && is_space(chars[i]) {
+    i += 1
+  }
+  i
+}
+
+///|
+fn match_word_at(chars : Array[Char], pos : Int32, word : String) -> Int32? {
+  if pos > 0 && is_word_char(chars[pos - 1]) {
+    return None
+  }
+  let w = word.to_array()
+  let n = chars.length()
+  if pos + w.length() > n {
+    return None
+  }
+  for k = 0; k < w.length(); k = k + 1 {
+    if chars[pos + k] != w[k] {
+      return None
+    }
+  }
+  let end = pos + w.length()
+  if end < n && is_word_char(chars[end]) {
+    return None
+  }
+  Some(end)
+}
+
+///|
+fn has_word(chars : Array[Char], word : String) -> Bool {
+  for i = 0; i < chars.length(); i = i + 1 {
+    if match_word_at(chars, i, word) is Some(_) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn has_any_word(chars : Array[Char], words : Array[String]) -> Bool {
+  for w in words {
+    if has_word(chars, w) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn has_word_paren(chars : Array[Char], words : Array[String]) -> Bool {
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    for w in words {
+      match match_word_at(chars, i, w) {
+        Some(end) => {
+          let p = skip_ws(chars, end)
+          if p < n && chars[p] == '(' {
+            return true
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  false
+}
+
+///|
+fn has_word_pair(chars : Array[Char], w1 : String, w2s : Array[String]) -> Bool {
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    match match_word_at(chars, i, w1) {
+      Some(end1) => {
+        let p = skip_ws(chars, end1)
+        if p > end1 {
+          for w2 in w2s {
+            if match_word_at(chars, p, w2) is Some(_) {
+              return true
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+fn has_bitwise_op(chars : Array[Char]) -> Bool {
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    let c = chars[i]
+    if c == '~' {
+      return true
+    }
+    if i + 1 < n &&
+      ((c == '<' && chars[i + 1] == '<') || (c == '>' && chars[i + 1] == '>')) {
+      return true
+    }
+    if c == '&' && (i == 0 || chars[i - 1] != '|') {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn has_insert_select(chars : Array[Char]) -> Bool {
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    match match_word_at(chars, i, "insert") {
+      Some(end1) =>
+        for j = end1; j < n; j = j + 1 {
+          if chars[j] == ';' {
+            break
+          }
+          if match_word_at(chars, j, "select") is Some(_) {
+            return true
+          }
+        }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+fn has_subquery(chars : Array[Char]) -> Bool {
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    if chars[i] == '(' {
+      let p = skip_ws(chars, i + 1)
+      if match_word_at(chars, p, "select") is Some(_) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn read_ident(chars : Array[Char], start : Int32) -> Int32? {
+  let n = chars.length()
+  let mut i = start
+  while i < n && is_word_char(chars[i]) {
+    i += 1
+  }
+  if i > start {
+    Some(i)
+  } else {
+    None
+  }
+}
+
+///|
+/// Matches `\bFROM\s+\w+(\s+(AS\s+)?\w+)?\s*,`
+fn has_comma_join(chars : Array[Char]) -> Bool {
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    match match_word_at(chars, i, "from") {
+      Some(end1) => {
+        let p1 = skip_ws(chars, end1)
+        if p1 == end1 {
+          continue
+        }
+        match read_ident(chars, p1) {
+          Some(end2) => {
+            let p2 = skip_ws(chars, end2)
+            if p2 < n && chars[p2] == ',' {
+              return true
+            }
+            if p2 > end2 {
+              // Optional `(AS\s+)?\w+`
+              let alias_start = match match_word_at(chars, p2, "as") {
+                Some(as_end) => {
+                  let after_as = skip_ws(chars, as_end)
+                  if after_as > as_end {
+                    after_as
+                  } else {
+                    p2
+                  }
+                }
+                None => p2
+              }
+              match read_ident(chars, alias_start) {
+                Some(end3) => {
+                  let p3 = skip_ws(chars, end3)
+                  if p3 < n && chars[p3] == ',' {
+                    return true
+                  }
+                }
+                None => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+/// Matches `(^|;|\(|\bFROM)\s*VALUES\b` (multiline)
+fn has_values_query(chars : Array[Char]) -> Bool {
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    if i == 0 || chars[i - 1] == '\n' {
+      let p = skip_ws(chars, i)
+      if match_word_at(chars, p, "values") is Some(_) {
+        return true
+      }
+    }
+    if chars[i] == ';' || chars[i] == '(' {
+      let p = skip_ws(chars, i + 1)
+      if match_word_at(chars, p, "values") is Some(_) {
+        return true
+      }
+    }
+    match match_word_at(chars, i, "from") {
+      Some(end1) => {
+        let p = skip_ws(chars, end1)
+        if match_word_at(chars, p, "values") is Some(_) {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+/// Matches `\b(BEGIN|COMMIT|SAVEPOINT|RELEASE)\b|\bROLLBACK\b(?!\s*\))`
+fn has_transaction(chars : Array[Char]) -> Bool {
+  if has_any_word(chars, ["begin", "commit", "savepoint", "release"]) {
+    return true
+  }
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    match match_word_at(chars, i, "rollback") {
+      Some(end1) => {
+        let p = skip_ws(chars, end1)
+        if !(p < n && chars[p] == ')') {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+/// Matches `^\s*WITH\b|\bWITH\s+RECURSIVE\b|\(\s*WITH\b` (multiline)
+fn has_with_cte(chars : Array[Char]) -> Bool {
+  let n = chars.length()
+  if has_word_pair(chars, "with", ["recursive"]) {
+    return true
+  }
+  for i = 0; i < n; i = i + 1 {
+    if i == 0 || chars[i - 1] == '\n' {
+      let p = skip_ws(chars, i)
+      if match_word_at(chars, p, "with") is Some(_) {
+        return true
+      }
+    }
+    if chars[i] == '(' {
+      let p = skip_ws(chars, i + 1)
+      if match_word_at(chars, p, "with") is Some(_) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn collapse_ws_head(s : String, limit : Int32) -> String {
+  let out = StringBuilder()
+  let mut in_ws = true
+  let mut count = 0
+  for c in s {
+    if is_space(c) {
+      if !in_ws {
+        in_ws = true
+      }
+    } else {
+      if in_ws && count > 0 {
+        if count >= limit {
+          break
+        }
+        out.write_char(' ')
+        count += 1
+      }
+      if count >= limit {
+        break
+      }
+      out.write_char(c)
+      count += 1
+      in_ws = false
+    }
+  }
+  out.to_string()
+}
+
+///|
+fn is_milestone_dir(name : String) -> Bool {
+  let chars = name.to_array()
+  chars.length() == 3 &&
+  chars[0] == 'm' &&
+  is_digit(chars[1]) &&
+  is_digit(chars[2])
+}
+
+///|
+fn check_markers(level : Int32, code : String) -> Array[(Int32, String)] {
+  let chars = code.to_lower().to_array()
+  let scalar_fns = [
+    "abs", "char", "coalesce", "concat", "concat_ws", "format", "printf", "glob",
+    "ifnull", "iif", "if", "instr", "length", "like", "likelihood", "likely", "lower",
+    "ltrim", "nullif", "octet_length", "quote", "replace", "round", "rtrim", "sign",
+    "substr", "substring", "trim", "unhex", "unicode", "unlikely", "upper", "zeroblob",
+    "hex", "sqrt", "pow", "power", "floor", "ceil", "ceiling", "exp", "ln", "log",
+    "log10", "log2", "sin", "cos", "tan", "pi", "mod", "trunc", "degrees", "radians",
+    "atan2", "acos", "asin", "atan", "sinh", "cosh", "tanh", "acosh", "asinh", "atanh",
+  ]
+  let changes_fns = ["changes", "total_changes", "last_insert_rowid"]
+  let agg_fns = ["count", "sum", "total", "avg", "group_concat", "string_agg"]
+  let dt_fns = [
+    "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff",
+  ]
+  let matched : Array[(Int32, String)] = []
+  fn check(need : Int32, label : String, cond : Bool) -> Unit {
+    if need > level && cond {
+      matched.push((need, label))
+    }
+  }
+  check(2, "CASE", has_word(chars, "case"))
+  check(2, "CAST", has_word_paren(chars, ["cast"]))
+  check(2, "BETWEEN", has_word(chars, "between"))
+  check(2, "IN (...)", has_word_paren(chars, ["in"]))
+  check(2, "LIKE/GLOB", has_any_word(chars, ["like", "glob"]))
+  check(2, "COLLATE", has_word(chars, "collate"))
+  check(2, "IS DISTINCT FROM", has_word_pair(chars, "distinct", ["from"]))
+  check(2, "bitwise op", has_bitwise_op(chars))
+  check(2, "scalar function", has_word_paren(chars, scalar_fns))
+  check(3, "LIMIT", has_word(chars, "limit"))
+  check(3, "SELECT DISTINCT", has_word_pair(chars, "select", ["distinct"]))
+  check(3, "UPDATE", has_word(chars, "update"))
+  check(3, "DELETE", has_word(chars, "delete"))
+  check(
+    3,
+    "conflict clause",
+    has_word_pair(chars, "replace", ["into"]) ||
+    has_word_pair(chars, "or", [
+      "replace", "ignore", "abort", "fail", "rollback",
+    ]),
+  )
+  check(3, "ON CONFLICT", has_word_pair(chars, "on", ["conflict"]))
+  check(3, "RETURNING", has_word(chars, "returning"))
+  check(3, "NULLS FIRST/LAST", has_word_pair(chars, "nulls", ["first", "last"]))
+  check(3, "DEFAULT VALUES", has_word_pair(chars, "default", ["values"]))
+  check(3, "INSERT ... SELECT", has_insert_select(chars))
+  check(3, "changes()", has_word_paren(chars, changes_fns))
+  check(3, "rowid", has_any_word(chars, ["rowid", "oid", "_rowid_"]))
+  check(4, "aggregate", has_word_paren(chars, agg_fns))
+  check(4, "GROUP BY", has_word_pair(chars, "group", ["by"]))
+  check(4, "HAVING", has_word(chars, "having"))
+  check(4, "FILTER", has_word_paren(chars, ["filter"]))
+  check(4, "date/time", has_word_paren(chars, dt_fns))
+  check(5, "JOIN", has_word(chars, "join"))
+  check(5, "compound", has_any_word(chars, ["union", "intersect", "except"]))
+  check(5, "EXISTS", has_word_paren(chars, ["exists"]))
+  check(5, "subquery", has_subquery(chars))
+  check(5, "comma join", has_comma_join(chars))
+  check(5, "VALUES as query", has_values_query(chars))
+  check(6, "INDEX", has_word(chars, "index"))
+  check(6, "VIEW", has_word(chars, "view"))
+  check(6, "ALTER", has_word(chars, "alter"))
+  check(6, "transaction", has_transaction(chars))
+  check(
+    6,
+    "sqlite_schema",
+    has_any_word(chars, ["sqlite_schema", "sqlite_master"]),
+  )
+  check(7, "WITH", has_with_cte(chars))
+  check(7, "OVER", has_word(chars, "over"))
+  check(7, "WINDOW", has_word(chars, "window"))
+  matched
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let cases_dir = if args.length() > 1 { args[1] } else { "tests/cases" }
+  let dirs = @fs.readdir(cases_dir)
+  dirs.sort_by(fn(a, b) { a.lexical_compare(b) })
+  let mut hits = 0
+  for m in dirs {
+    if !is_milestone_dir(m) {
+      continue
+    }
+    let level = @string.parse_int(m[1:])
+    let mdir = "\{cases_dir}/\{m}"
+    let files = @fs.readdir(mdir)
+    files.sort_by(fn(a, b) { a.lexical_compare(b) })
+    for f in files {
+      if !f.has_suffix(".sql") {
+        continue
+      }
+      let content = @fs.read_text("\{mdir}/\{f}")
+      for p in parse_test(content) {
+        if p.runner != "engine" {
+          continue
+        }
+        for stmt in split_statements(p.script) {
+          let code = strip_sql(stmt)
+          for hit in check_markers(level, code) {
+            let (need, label) = hit
+            hits += 1
+            let one = collapse_ws_head(stmt, 150)
+            println("\{m}/\{f}: needs M\{need} (\{label}): \{one}")
+          }
+        }
+      }
+    }
+  }
+  println("\{hits} suspect statements")
+}

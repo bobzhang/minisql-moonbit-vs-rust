@@ -346,20 +346,20 @@ Minor items:
 ## Reproducing
 
 ```
-python3 analysis/scripts/extract_builds.py        # builds.json, bash_commands.json
-python3 analysis/scripts/classify_errors.py       # compile_errors.json/.csv (manual labels inside)
-python3 analysis/scripts/followups.py moonbit     # agent reaction after each failure (for labelling)
-python3 analysis/scripts/api_discovery.py         # api_discovery.json
-python3 analysis/scripts/fn_inventory.py && python3 analysis/scripts/helpers.py   # missing_in_core.json/.csv
-bash    analysis/scripts/std_usage.sh             # std/core facility counts
-python3 analysis/scripts/code_shape.py            # code_shape.json
-python3 analysis/scripts/build_and_time.py <ws>   # build_times.json (ws = copies of the work dirs)
-python3 analysis/scripts/time_engines.py <ws>     # perf_times.json/.csv
-python3 analysis/scripts/microbench.py <ws>       # microbench_times.json/.csv (inputs in analysis/microbench)
+moon run analysis/scripts/extract_builds.mbtx        # builds.json, bash_commands.json
+moon run analysis/scripts/classify_errors.mbtx       # compile_errors.json/.csv (manual labels inside)
+moon run analysis/scripts/followups.mbtx -- moonbit  # agent reaction after each failure (for labelling)
+moon run analysis/scripts/api_discovery.mbtx         # api_discovery.json
+moon run analysis/scripts/fn_inventory.mbtx && moon run analysis/scripts/helpers.mbtx   # missing_in_core.json/.csv
+moon run analysis/scripts/std_usage.mbtx             # std/core facility counts
+moon run analysis/scripts/code_shape.mbtx            # code_shape.json
+moon run analysis/scripts/build_and_time.mbtx -- <ws> # build_times.json (ws = copies of the work dirs)
+python3  analysis/scripts/time_engines.py <ws>       # perf_times.json/.csv
+moon run analysis/scripts/microbench.mbtx -- <ws>    # microbench_times.json/.csv (inputs in analysis/microbench)
 ```
 
 Caveats:
 * There are 3 trials per language.
-* Root-cause labels are manual; they are in `classify_errors.py` so they can be reviewed.
+* Root-cause labels are manual; they are in `classify_errors.mbtx` so they can be reviewed.
 * "Calls to next build" includes turns the agent spent on other work before rebuilding, so it is an upper bound on the cost of a fix.
 * Per-test runtimes of the perf suite are confounded by planner choices; the micro-benchmarks are the like-for-like comparison.
