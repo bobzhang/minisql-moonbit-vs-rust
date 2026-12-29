@@ -1,0 +1,198 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// Build each trial's final engine (release) in a scratch copy and time clean
+/// and incremental builds, plus `check`. Writes analysis/build_times.json.
+///
+/// Usage: moon run analysis/scripts/build_and_time.mbtx -- <scratch_ws_dir> [--out FILE]
+/// (scratch_ws_dir holds copies of trial workspaces named rust-t1..t3, moonbit-t1..t3)
+async fn run_cmd(
+  prog : String,
+  args : Array[String],
+  cwd : String,
+) -> (Double, Int32, String) {
+  let t0 = @async.now()
+  let r = @process.run(
+    prog,
+    args,
+    cwd~,
+    stdout=Collect,
+    stderr=DuplicateStdout,
+    accepted_exit_code=fn(_) { true },
+  )
+  let dt = (@async.now() - t0).to_double() / 1000.0
+  let out = @utf8.decode_lossy(r.stdout_binary())
+  let chars = out.to_array()
+  let tail = if chars.length() <= 2000 {
+    out
+  } else {
+    String::from_array(chars[chars.length() - 2000:])
+  }
+  (dt, r.exit_code, tail)
+}
+
+///|
+async fn main_source(root : String) -> (String, String) {
+  let cands : Array[(String, String)] = []
+  async fn walk(dir : String, rel_dir : String) -> Unit {
+    let entries = @fs.readdir(dir)
+    entries.sort_by(fn(a, b) { a.lexical_compare(b) })
+    for name in entries {
+      if name == "_build" ||
+        name == "target" ||
+        name == "io" ||
+        name == "tests" ||
+        name == "tools" ||
+        name == ".git" ||
+        name == ".mooncakes" {
+        continue
+      }
+      let full = "\{dir}/\{name}"
+      let rel = if rel_dir.length() == 0 { name } else { "\{rel_dir}/\{name}" }
+      if @fs.kind(full) == Directory {
+        walk(full, rel)
+      } else if (name.has_suffix(".rs") || name.has_suffix(".mbt")) &&
+        name.contains("value") &&
+        !name.contains("test") {
+        cands.push((full, rel))
+      }
+    }
+  }
+  walk(root, "")
+  cands.sort_by(fn(a, b) {
+    let c = a.0.length().compare(b.0.length())
+    if c != 0 {
+      c
+    } else {
+      a.0.lexical_compare(b.0)
+    }
+  })
+  cands[0]
+}
+
+///|
+fn median3(xs : Array[Double]) -> Double {
+  let s = xs.copy()
+  s.sort_by(fn(a, b) { a.compare(b) })
+  s[s.length() / 2]
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let mut ws = ""
+  let mut out_path = "analysis/build_times.json"
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--out" =>
+        if i + 1 < args.length() {
+          out_path = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run analysis/scripts/build_and_time.mbtx -- <scratch_ws_dir> [--out FILE]",
+        )
+        return
+      }
+      a => if ws.length() == 0 { ws = a }
+    }
+    i += 1
+  }
+  if ws.length() == 0 {
+    println(
+      "Usage: moon run analysis/scripts/build_and_time.mbtx -- <scratch_ws_dir> [--out FILE]",
+    )
+    @env.exit(2)
+  }
+
+  let trials = [
+    "rust-t1", "rust-t2", "rust-t3", "moonbit-t1", "moonbit-t2", "moonbit-t3",
+  ]
+  let res : Map[String, Json] = Map([])
+
+  for t in trials {
+    let root = "\{ws}/\{t}"
+    let is_rust = t.has_prefix("rust")
+    let prog = if is_rust { "cargo" } else { "moon" }
+    let binary = if is_rust {
+      "\{root}/target/release/minisql"
+    } else {
+      "\{root}/_build/native/release/build/cmd/main/main.exe"
+    }
+    let runs : Array[Double] = []
+    for _k = 0; _k < 3; _k = _k + 1 {
+      let _ = run_cmd(prog, ["clean"], root)
+      let (dt, rc, out) = run_cmd(prog, ["build", "--release"], root)
+      if rc != 0 {
+        println("build failed for \{t}:\n\{out}")
+        @env.exit(1)
+      }
+      runs.push(dt)
+    }
+    let (src_full, src_rel) = main_source(root)
+    let orig = @fs.read_text(src_full)
+    let inc : Array[Double] = []
+    let chk : Array[Double] = []
+    {
+      defer @async.protect_from_cancel(async fn() {
+        @fs.write_text(src_full, orig, create_mode=CreateOrTruncate)
+      })
+      for k = 0; k < 3; k = k + 1 {
+        @fs.write_text(
+          src_full,
+          "\{orig}\n// touch \{k}\n",
+          create_mode=CreateOrTruncate,
+        )
+        let (dt1, _, _) = run_cmd(prog, ["build", "--release"], root)
+        inc.push(dt1)
+        @fs.write_text(
+          src_full,
+          "\{orig}\n// touch \{k}b\n",
+          create_mode=CreateOrTruncate,
+        )
+        let (dt2, _, _) = run_cmd(prog, ["check"], root)
+        chk.push(dt2)
+      }
+    }
+    let _ = run_cmd(prog, ["build", "--release"], root)
+    let bin_bytes = @fs.file_size(binary)
+    let unstripped = "\{binary}.unstripped"
+    let stripped = "\{binary}.stripped"
+    let _ = @process.run("cp", [binary, unstripped])
+    let _ = @process.run("cp", [binary, stripped])
+    let _ = @process.run("strip", [stripped])
+    let stripped_bytes = @fs.file_size(stripped)
+
+    let runs_j : Array[Json] = []
+    for dt in runs {
+      runs_j.push(Json::number(dt))
+    }
+    let r : Map[String, Json] = Map([])
+    r["clean_release_build_s"] = Json::number(median3(runs))
+    r["clean_release_build_runs"] = Json::array(runs_j)
+    r["touched_file"] = Json::string(src_rel)
+    r["incremental_release_build_s"] = Json::number(median3(inc))
+    r["incremental_check_s"] = Json::number(median3(chk))
+    r["binary_bytes"] = Json::number(bin_bytes.to_double())
+    r["binary_bytes_stripped"] = Json::number(stripped_bytes.to_double())
+    let rj = Json::object(r)
+    res[t] = rj
+    println("\{t} \{rj.stringify()}")
+  }
+  @fs.write_text(
+    out_path,
+    Json::object(res).stringify(indent=1),
+    create_mode=CreateOrTruncate,
+  )
+}

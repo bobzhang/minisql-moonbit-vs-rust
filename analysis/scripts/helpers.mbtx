@@ -1,0 +1,431 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/math",
+}
+----
+
+///|
+/// Hand-written MoonBit helpers that have a Rust std equivalent: lines/chars
+/// per trial. Uses analysis/fn_inventory.json (run fn_inventory.mbtx first).
+/// Writes analysis/missing_in_core.json and analysis/missing_in_core.csv.
+///
+/// Usage: moon run analysis/scripts/helpers.mbtx -- [--runs DIR] [--analysis-dir DIR]
+fn expand_home(p : String) -> String {
+  if p.has_prefix("~/") {
+    match @env.get_env_var("HOME") {
+      Some(home) => "\{home}\{p[1:]}"
+      None => p
+    }
+  } else if p == "~" {
+    @env.get_env_var("HOME").unwrap_or(p)
+  } else {
+    p
+  }
+}
+
+///|
+fn round_half_even(x : Double) -> Int64 {
+  let f = @math.floor(x)
+  let diff = x - f
+  if diff < 0.5 {
+    f.to_int64()
+  } else if diff > 0.5 {
+    (f + 1.0).to_int64()
+  } else {
+    let fi = f.to_int64()
+    if fi % 2L == 0L {
+      fi
+    } else {
+      fi + 1L
+    }
+  }
+}
+
+///|
+fn round1(x : Double) -> Double {
+  round_half_even(x * 10.0).to_double() / 10.0
+}
+
+///|
+fn pad_right(s : String, width : Int32) -> String {
+  let out = StringBuilder()
+  out.write_string(s)
+  for _i = s.length(); _i < width; _i = _i + 1 {
+    out.write_char(' ')
+  }
+  out.to_string()
+}
+
+///|
+fn j_str(m : Map[String, Json], k : String) -> String {
+  match m.get(k) {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+fn j_int(m : Map[String, Json], k : String) -> Int32 {
+  match m.get(k) {
+    Some(Number(n, ..)) => n.to_int()
+    _ => 0
+  }
+}
+
+///|
+fn nonblank_count(s : String) -> Int32 {
+  let mut n = 0
+  for lv in s.split("\n") {
+    if lv.trim().length() > 0 {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+fn csv_escape(s : String) -> String {
+  if s.contains(",") || s.contains("\"") || s.contains("\n") {
+    let q = s.replace_all(old="\"", new="\"\"")
+    "\"\{q}\""
+  } else {
+    s
+  }
+}
+
+///|
+struct CatSpec {
+  name : String
+  rust_std : String
+  why : String
+  files : Array[(String, Array[String])]
+  fns : Array[(String, Array[String])]
+  extra_lines : Array[(String, Int32)]
+}
+
+///|
+fn lookup_arr(
+  pairs : Array[(String, Array[String])],
+  key : String,
+) -> Array[String] {
+  for p in pairs {
+    if p.0 == key {
+      return p.1
+    }
+  }
+  []
+}
+
+///|
+fn lookup_int(pairs : Array[(String, Int32)], key : String) -> Int32 {
+  for p in pairs {
+    if p.0 == key {
+      return p.1
+    }
+  }
+  0
+}
+
+///|
+async fn resolve_trial(runs_opt : String?, trial : String) -> String {
+  match runs_opt {
+    Some(r) => {
+      let w = "\{r}/\{trial}/work"
+      if @fs.exists(w) {
+        w
+      } else {
+        "\{r}/\{trial}"
+      }
+    }
+    None => {
+      let live = expand_home("~/minisql-bench-runs/\{trial}/work")
+      if @fs.exists(live) {
+        live
+      } else {
+        "implementations/\{trial}"
+      }
+    }
+  }
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let mut runs_opt : String? = None
+  let mut analysis_dir = "analysis"
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--runs" | "--runs-dir" =>
+        if i + 1 < args.length() {
+          runs_opt = Some(expand_home(args[i + 1]))
+          i += 1
+        }
+      "--analysis-dir" | "--dir" =>
+        if i + 1 < args.length() {
+          analysis_dir = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run analysis/scripts/helpers.mbtx -- [--runs DIR] [--analysis-dir DIR]",
+        )
+        return
+      }
+      _ => ()
+    }
+    i += 1
+  }
+
+  let inv = match
+    @json.parse(@fs.read_text("\{analysis_dir}/fn_inventory.json")) {
+    Object(m) => m
+    _ => abort("invalid fn_inventory.json")
+  }
+  let mbt_trials = ["moonbit-t1", "moonbit-t2", "moonbit-t3"]
+
+  let cats : Array[CatSpec] = [
+    {
+      name: "ordered_map",
+      rust_std: "std::collections::BTreeMap: range(lo..hi) with Bound, .rev(), first/last_key_value, custom Ord on key type",
+      why: "@sorted_map has no reverse or open-ended range iteration, no lower_bound/seek, no first/last, no custom comparator; t1 also wanted cheap persistent snapshots",
+      files: [
+        ("moonbit-t1", ["db/ptree.mbt"]),
+        ("moonbit-t2", ["engine/ordmap.mbt"]),
+        ("moonbit-t3", ["sql/sorted.mbt"]),
+      ],
+      fns: [],
+      extra_lines: [],
+    },
+    {
+      name: "exact_float_digits",
+      rust_std: "format!(\"{:.29e}\", x) / format!(\"{:.40e}\", x) (1 line) inside fp_decode",
+      why: "no precision/exponent float formatting in core (Double::to_string is shortest round-trip only)",
+      files: [],
+      fns: [
+        ("moonbit-t1", ["hi_part", "dekker_mul2"]),
+        ("moonbit-t2", ["exact_decimal"]),
+        ("moonbit-t3", ["limbs_to_digits", "limbs_mul_small", "exact_decimal"]),
+      ],
+      extra_lines: [("moonbit-t1", 58)],
+    },
+    {
+      name: "checked_int64",
+      rust_std: "i64::checked_add/checked_sub/checked_mul (12-15 call sites per trial)",
+      why: "no checked/overflowing integer ops in core (primer supplied the snippet)",
+      files: [],
+      fns: [
+        ("moonbit-t1", ["mul_checked"]),
+        ("moonbit-t2", ["add_checked", "sub_checked", "mul_checked"]),
+        ("moonbit-t3", ["mul_checked"]),
+      ],
+      extra_lines: [("moonbit-t1", 8), ("moonbit-t3", 8)],
+    },
+    {
+      name: "utf8_order_compare",
+      rust_std: "a.cmp(b) on &str / &[u8] (byte-wise = code point order)",
+      why: "String compare is shortlex; lexical_compare is by UTF-16 code unit, which differs from UTF-8/code-point order for U+E000..U+FFFF vs surrogates; Bytes::lexical_compare exists but was not used",
+      files: [],
+      fns: [
+        ("moonbit-t1", ["compare_text", "fix_cu", "compare_bytes"]),
+        ("moonbit-t2", ["text_compare", "utf16_fix"]),
+        ("moonbit-t3", ["compare_text", "map_code_unit", "compare_bytes"]),
+      ],
+      extra_lines: [],
+    },
+    {
+      name: "code_unit_ascii_classes",
+      rust_std: "u8::is_ascii_digit / is_ascii_whitespace / is_ascii_alphanumeric / to_ascii_lowercase",
+      why: "s[i] is UInt16; the ASCII predicates exist on Char only, so agents wrote UInt16/Int versions",
+      files: [],
+      fns: [
+        (
+          "moonbit-t1",
+          [
+            "is_space_cu", "is_digit_cu", "ascii_lower_cu", "lower_ascii", "is_digit_i",
+            "is_space_i",
+          ],
+        ),
+        (
+          "moonbit-t2",
+          [
+            "is_space_cu", "is_digit_cu", "is_space_at", "is_digit_at", "is_hex_cu",
+            "fold_ascii", "lower_ascii_char",
+          ],
+        ),
+        ("moonbit-t3", ["is_space_code", "is_digit", "fold_ascii", "like_fold"]),
+      ],
+      extra_lines: [],
+    },
+    {
+      name: "stable_sort_by",
+      rust_std: "slice::sort_by (stable)",
+      why: "Array::sort_by is unstable; stable_sort exists only for T : Compare (no comparator variant)",
+      files: [],
+      fns: [
+        ("moonbit-t1", ["stable_sort"]),
+        ("moonbit-t2", []),
+        ("moonbit-t3", []),
+      ],
+      extra_lines: [],
+    },
+    {
+      name: "zero_padded_ints",
+      rust_std: "format!(\"{:02}\") / {:04} / {:>w$} (43-47 width specifiers per trial)",
+      why: "no width/precision format specifiers; String::pad_start exists but was never used",
+      files: [],
+      fns: [
+        ("moonbit-t1", ["pad_int", "space_pad"]),
+        ("moonbit-t2", ["pad_int"]),
+        ("moonbit-t3", ["zpad", "zpad_signed", "spad"]),
+      ],
+      extra_lines: [],
+    },
+    {
+      name: "big_endian_ints",
+      rust_std: "u16/u32::from_be_bytes, to_be_bytes (21-26 uses per trial)",
+      why: "helpers exist (@buffer write_*_be, bitstring patterns u16be/u32be) but random-access reads at an offset have no direct API",
+      files: [],
+      fns: [
+        (
+          "moonbit-t1",
+          ["Pager::u16", "Pager::u32", "hdr_u32", "put_u16", "put_u32"],
+        ),
+        (
+          "moonbit-t2",
+          [
+            "DbFile::u16", "DbFile::u32", "put_u16", "put_u32", "u32_prefix", "get_u32",
+          ],
+        ),
+        (
+          "moonbit-t3",
+          ["Pager::u16", "Pager::u32", "put_u16", "put_u32", "header_u32"],
+        ),
+      ],
+      extra_lines: [],
+    },
+  ]
+
+  let out : Map[String, Json] = Map([])
+  let csv_rows : Array[String] = [
+    "category,trial,lines,chars,approx_tokens,items",
+  ]
+  let tot_lines : Map[String, Int32] = Map([
+    ("moonbit-t1", 0),
+    ("moonbit-t2", 0),
+    ("moonbit-t3", 0),
+  ])
+  let tot_tokens : Map[String, Int32] = Map([
+    ("moonbit-t1", 0),
+    ("moonbit-t2", 0),
+    ("moonbit-t3", 0),
+  ])
+
+  for spec in cats {
+    let per_trial : Map[String, Json] = Map([])
+    let mut sum_lines = 0
+    let mut sum_tokens = 0
+    let line_strs : Array[String] = []
+    for t in mbt_trials {
+      let mut lines = 0
+      let mut chars = 0
+      let names : Array[String] = []
+      let root = resolve_trial(runs_opt, t)
+      for f in lookup_arr(spec.files, t) {
+        let txt = @fs.read_text("\{root}/\{f}")
+        lines += nonblank_count(txt)
+        chars += txt.length()
+        names.push(f)
+      }
+      let t_items = match inv.get(t) {
+        Some(Array(a)) => a
+        _ => []
+      }
+      for fn_name in lookup_arr(spec.fns, t) {
+        let mut found = false
+        for item in t_items {
+          match item {
+            Object(m) if j_str(m, "name") == fn_name => {
+              lines += j_int(m, "lines")
+              chars += j_int(m, "chars")
+              names.push(fn_name)
+              found = true
+              break
+            }
+            _ => ()
+          }
+        }
+        if !found {
+          println("missing \{t} \{fn_name}")
+        }
+      }
+      let extra = lookup_int(spec.extra_lines, t)
+      lines += extra
+      chars += extra * 30
+      let approx_tok = round_half_even(chars.to_double() / 4.0).to_int()
+      sum_lines += lines
+      sum_tokens += approx_tok
+      tot_lines[t] = tot_lines[t] + lines
+      tot_tokens[t] = tot_tokens[t] + approx_tok
+      line_strs.push(lines.to_string())
+      let names_json : Array[Json] = []
+      for n in names {
+        names_json.push(Json::string(n))
+      }
+      let pt : Map[String, Json] = Map([])
+      pt["lines"] = Json::number(lines.to_double())
+      pt["chars"] = Json::number(chars.to_double())
+      pt["approx_tokens"] = Json::number(approx_tok.to_double())
+      pt["items"] = Json::array(names_json)
+      per_trial[t] = Json::object(pt)
+      let row_fields = [
+        csv_escape(spec.name),
+        csv_escape(t),
+        lines.to_string(),
+        chars.to_string(),
+        approx_tok.to_string(),
+        csv_escape(names.join(" ")),
+      ]
+      csv_rows.push(row_fields.join(","))
+    }
+    let mean_lines = round1(sum_lines.to_double() / 3.0)
+    let mean_tokens = round_half_even(sum_tokens.to_double() / 3.0).to_int()
+    let cat_obj : Map[String, Json] = Map([])
+    cat_obj["rust_std"] = Json::string(spec.rust_std)
+    cat_obj["why"] = Json::string(spec.why)
+    cat_obj["per_trial"] = Json::object(per_trial)
+    cat_obj["mean_lines"] = Json::number(mean_lines)
+    cat_obj["mean_tokens"] = Json::number(mean_tokens.to_double())
+    out[spec.name] = Json::object(cat_obj)
+    println(
+      "\{pad_right(spec.name, 25)} lines/trial \{line_strs.join(" ")}  mean_tokens=\{mean_tokens}",
+    )
+  }
+
+  let tl_json : Map[String, Json] = Map([])
+  let tt_json : Map[String, Json] = Map([])
+  for t in mbt_trials {
+    tl_json[t] = Json::number(tot_lines[t].to_double())
+    tt_json[t] = Json::number(tot_tokens[t].to_double())
+  }
+  let total_obj : Map[String, Json] = Map([])
+  total_obj["lines"] = Json::object(tl_json)
+  total_obj["approx_tokens"] = Json::object(tt_json)
+  out["_total"] = Json::object(total_obj)
+  println(
+    "TOTAL lines moonbit-t1=\{tot_lines["moonbit-t1"]} moonbit-t2=\{tot_lines["moonbit-t2"]} moonbit-t3=\{tot_lines["moonbit-t3"]} approx code tokens moonbit-t1=\{tot_tokens["moonbit-t1"]} moonbit-t2=\{tot_tokens["moonbit-t2"]} moonbit-t3=\{tot_tokens["moonbit-t3"]}",
+  )
+  @fs.write_text(
+    "\{analysis_dir}/missing_in_core.json",
+    Json::object(out).stringify(indent=1),
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    "\{analysis_dir}/missing_in_core.csv",
+    csv_rows.join("\r\n") + "\r\n",
+    create_mode=CreateOrTruncate,
+  )
+}

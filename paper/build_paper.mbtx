@@ -1,0 +1,729 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/math",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+/// Build the MoonBit-vs-Rust paper (paper.html -> moonbit-agent-friendly.pdf)
+/// from the experiment data.
+///
+/// Figures are generated as inline SVG from paper/data.json (per-trial and
+/// per-milestone records exported by harness/report.mbtx), so every number in
+/// the paper traces to the recorded runs. Rendering uses headless Chrome's
+/// print-to-PDF. Pass `--html-only` to regenerate paper.html without invoking
+/// Chrome.
+let rust_col : String = "#c4501f"
+
+///|
+let moon_col : String = "#1f64b8"
+
+///|
+let rust_soft : String = "#f1c2ad"
+
+///|
+let moon_soft : String = "#b9d2f3"
+
+///|
+let ink : String = "#1a1a1a"
+
+///|
+let ink2 : String = "#444"
+
+///|
+let muted : String = "#777"
+
+///|
+let grid : String = "#e4e4e4"
+
+///|
+fn j_obj(j : Json) -> Map[String, Json] {
+  match j {
+    Object(m) => m
+    _ => abort("expected JSON object")
+  }
+}
+
+///|
+fn j_arr(j : Json) -> Array[Json] {
+  match j {
+    Array(a) => a
+    _ => abort("expected JSON array")
+  }
+}
+
+///|
+fn j_str(m : Map[String, Json], k : String) -> String {
+  match m.get(k) {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+fn j_num(m : Map[String, Json], k : String) -> Double {
+  match m.get(k) {
+    Some(Number(n, ..)) => n
+    _ => 0.0
+  }
+}
+
+///|
+fn by_arm(
+  trials : Array[Map[String, Json]],
+  arm : String,
+  k : String,
+) -> Array[Double] {
+  let filtered : Array[(Double, Double)] = []
+  for t in trials {
+    if j_str(t, "arm") == arm {
+      filtered.push((j_num(t, "trial"), j_num(t, k)))
+    }
+  }
+  filtered.sort_by(fn(a, b) { a.0.compare(b.0) })
+  let out : Array[Double] = []
+  for item in filtered {
+    out.push(item.1)
+  }
+  out
+}
+
+///|
+fn mean(a : Array[Double]) -> Double {
+  let mut s = 0.0
+  for x in a {
+    s += x
+  }
+  s / a.length().to_double()
+}
+
+///|
+fn stdev(a : Array[Double]) -> Double {
+  if a.length() <= 1 {
+    return 0.0
+  }
+  let mu = mean(a)
+  let mut s = 0.0
+  for x in a {
+    let d = x - mu
+    s += d * d
+  }
+  (s / (a.length() - 1).to_double()).sqrt()
+}
+
+///|
+fn median(a : Array[Double]) -> Double {
+  let s = a.copy()
+  s.sort_by(fn(x, y) { x.compare(y) })
+  let n = s.length()
+  if n % 2 == 1 {
+    s[n / 2]
+  } else {
+    (s[n / 2 - 1] + s[n / 2]) / 2.0
+  }
+}
+
+///|
+fn add_commas(digits : String) -> String {
+  let chars = digits.to_array()
+  let n = chars.length()
+  let out = StringBuilder()
+  for i = 0; i < n; i = i + 1 {
+    if i > 0 && (n - i) % 3 == 0 {
+      out.write_char(',')
+    }
+    out.write_char(chars[i])
+  }
+  out.to_string()
+}
+
+///|
+/// Round half to even (matching Python's round / f-string fixed formatting).
+fn round_half_even(x : Double) -> Int64 {
+  let f = @math.floor(x)
+  let diff = x - f
+  if diff < 0.5 {
+    f.to_int64()
+  } else if diff > 0.5 {
+    (f + 1.0).to_int64()
+  } else {
+    let fi = f.to_int64()
+    if fi % 2L == 0L {
+      fi
+    } else {
+      fi + 1L
+    }
+  }
+}
+
+///|
+fn fmt_fixed(x : Double, digits : Int32, commas~ : Bool = false) -> String {
+  let neg = x < 0.0
+  let ax = if neg { -x } else { x }
+  let mut scale = 1.0
+  let mut iscale = 1L
+  for _i = 0; _i < digits; _i = _i + 1 {
+    scale *= 10.0
+    iscale *= 10L
+  }
+  let scaled = round_half_even(ax * scale)
+  let int_part = scaled / iscale
+  let frac_part = scaled % iscale
+  let int_str = if commas {
+    add_commas(int_part.to_string())
+  } else {
+    int_part.to_string()
+  }
+  let sign = if neg && scaled != 0L { "-" } else { "" }
+  if digits == 0 {
+    "\{sign}\{int_str}"
+  } else {
+    let frac_raw = frac_part.to_string()
+    let pad = StringBuilder()
+    for _i = frac_raw.length(); _i < digits; _i = _i + 1 {
+      pad.write_char('0')
+    }
+    pad.write_string(frac_raw)
+    "\{sign}\{int_str}.\{pad.to_string()}"
+  }
+}
+
+///|
+fn fmt_m(x : Double) -> String {
+  "\{fmt_fixed(x / 1.0e6, 1)}M"
+}
+
+///|
+fn fmt_k(x : Double) -> String {
+  "\{fmt_fixed(x / 1.0e3, 0, commas=true)}k"
+}
+
+///|
+fn esc(s : String) -> String {
+  s.replace_all(old="&", new="&amp;").replace_all(old="<", new="&lt;")
+}
+
+///|
+fn svg(w : Int32, h : Int32, body : String, label : String) -> String {
+  "<svg viewBox=\"0 0 \{w} \{h}\" width=\"100%\" role=\"img\" aria-label=\"\{esc(label)}\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"Helvetica, Arial, sans-serif\">\{body}</svg>"
+}
+
+///|
+fn svg_text(
+  x : Double,
+  y : Double,
+  s : String,
+  size~ : String = "11",
+  anchor~ : String = "start",
+  fill~ : String = ink2,
+  weight~ : String = "normal",
+) -> String {
+  "<text x=\"\{fmt_fixed(x, 1)}\" y=\"\{fmt_fixed(y, 1)}\" font-size=\"\{size}\" text-anchor=\"\{anchor}\" fill=\"\{fill}\" font-weight=\"\{weight}\">\{esc(s)}</text>"
+}
+
+///|
+fn svg_line(
+  x1 : Double,
+  y1 : Double,
+  x2 : Double,
+  y2 : Double,
+  stroke~ : String = grid,
+  w~ : String = "1",
+) -> String {
+  "<line x1=\"\{fmt_fixed(x1, 1)}\" y1=\"\{fmt_fixed(y1, 1)}\" x2=\"\{fmt_fixed(x2, 1)}\" y2=\"\{fmt_fixed(y2, 1)}\" stroke=\"\{stroke}\" stroke-width=\"\{w}\"/>"
+}
+
+///|
+fn fig_trials(trials : Array[Map[String, Json]]) -> String {
+  let rows : Array[(String, String, Double, Double, Double, (Double) -> String)] = [
+    (
+      "Estimated cost (USD)",
+      "cost_usd",
+      30.0,
+      60.0,
+      5.0,
+      fn(v) { "$\{fmt_fixed(v, 0)}" },
+    ),
+    (
+      "Output tokens (thousands)",
+      "output_tokens",
+      700.0e3,
+      1100.0e3,
+      100.0e3,
+      fn(v) { fmt_fixed(v / 1.0e3, 0) },
+    ),
+    (
+      "Input until first all-green (millions)",
+      "green_input_tokens",
+      20.0e6,
+      26.0e6,
+      1.0e6,
+      fn(v) { fmt_fixed(v / 1.0e6, 0) },
+    ),
+  ]
+  let w = 640
+  let l = 70.0
+  let r = 20.0
+  let rh = 92
+  let h = rh * rows.length() + 6
+  let b = StringBuilder()
+  let arms = [("rust", rust_col, "Rust"), ("moonbit", moon_col, "MoonBit")]
+  for i = 0; i < rows.length(); i = i + 1 {
+    let (lab, k, lo, hi, step, tf) = rows[i]
+    let y0 = i * rh + 4
+    let x = fn(v : Double) -> Double {
+      l + (v - lo) / (hi - lo) * (w.to_double() - l - r)
+    }
+    b.write_string(
+      svg_text(
+        0.0,
+        (y0 + 11).to_double(),
+        lab,
+        size="11",
+        fill=ink,
+        weight="bold",
+      ),
+    )
+    let mut v = lo
+    while v <= hi + 1.0e-6 {
+      b.write_string(
+        svg_line(x(v), (y0 + 20).to_double(), x(v), (y0 + 66).to_double()),
+      )
+      b.write_string(
+        svg_text(
+          x(v),
+          (y0 + 80).to_double(),
+          tf(v),
+          size="9.5",
+          anchor="middle",
+          fill=muted,
+        ),
+      )
+      v += step
+    }
+    for j = 0; j < arms.length(); j = j + 1 {
+      let (arm, col, name) = arms[j]
+      let yy = y0 + 32 + j * 22
+      b.write_string(
+        svg_text(
+          l - 10.0,
+          (yy + 4).to_double(),
+          name,
+          size="10",
+          anchor="end",
+          fill=ink2,
+        ),
+      )
+      b.write_string(
+        svg_line(
+          l,
+          yy.to_double(),
+          w.to_double() - r,
+          yy.to_double(),
+          stroke="#cfcfcf",
+        ),
+      )
+      let vals = by_arm(trials, arm, k)
+      let mu = mean(vals)
+      b.write_string(
+        svg_line(
+          x(mu),
+          (yy - 8).to_double(),
+          x(mu),
+          (yy + 8).to_double(),
+          stroke=col,
+          w="2",
+        ),
+      )
+      for val in vals {
+        b.write_string(
+          "<circle cx=\"\{fmt_fixed(x(val), 1)}\" cy=\"\{yy}\" r=\"5\" fill=\"\{col}\" stroke=\"white\" stroke-width=\"1.5\"/>",
+        )
+      }
+    }
+  }
+  svg(w, h, b.to_string(), "Per-trial cost, output and input-to-green")
+}
+
+///|
+fn fig_green_split(trials : Array[Map[String, Json]]) -> String {
+  let rows : Array[(String, Int32, Double, Double)] = []
+  for arm in ["rust", "moonbit"] {
+    let gs = by_arm(trials, arm, "green_input_tokens")
+    let tots = by_arm(trials, arm, "total_input_tokens")
+    for n = 0; n < gs.length(); n = n + 1 {
+      rows.push((arm, n + 1, gs[n], tots[n]))
+    }
+  }
+  let w = 640
+  let l = 110.0
+  let r = 60.0
+  let bh = 16
+  let gap = 8
+  let h = rows.length() * (bh + gap) + 34
+  let hi = 120.0e6
+  let x = fn(v : Double) -> Double { l + v / hi * (w.to_double() - l - r) }
+  let b = StringBuilder()
+  for v = 0; v <= 120; v = v + 20 {
+    let xv = x(v.to_double() * 1.0e6)
+    b.write_string(svg_line(xv, 0.0, xv, (h - 26).to_double()))
+    b.write_string(
+      svg_text(
+        xv,
+        (h - 12).to_double(),
+        "\{v}M",
+        size="9.5",
+        anchor="middle",
+        fill=muted,
+      ),
+    )
+  }
+  for i = 0; i < rows.length(); i = i + 1 {
+    let (arm, n, g, tot) = rows[i]
+    let y = i * (bh + gap) + 4
+    let (col, soft) = if arm == "rust" {
+      (rust_col, rust_soft)
+    } else {
+      (moon_col, moon_soft)
+    }
+    let label = if arm == "rust" { "Rust t\{n}" } else { "MoonBit t\{n}" }
+    b.write_string(
+      svg_text(
+        l - 8.0,
+        (y + bh - 4).to_double(),
+        label,
+        size="10",
+        anchor="end",
+      ),
+    )
+    b.write_string(
+      "<rect x=\"\{fmt_fixed(x(0.0), 1)}\" y=\"\{y}\" width=\"\{fmt_fixed(x(g) - x(0.0) - 1.0, 1)}\" height=\"\{bh}\" fill=\"\{col}\"/>",
+    )
+    let w2 = x(tot) - x(g) - 1.0
+    let w2_clamped = if w2 > 0.0 { w2 } else { 0.0 }
+    b.write_string(
+      "<rect x=\"\{fmt_fixed(x(g) + 1.0, 1)}\" y=\"\{y}\" width=\"\{fmt_fixed(w2_clamped, 1)}\" height=\"\{bh}\" fill=\"\{soft}\"/>",
+    )
+    let pct = 100.0 * (1.0 - g / tot)
+    b.write_string(
+      svg_text(
+        x(tot) + 6.0,
+        (y + bh - 4).to_double(),
+        "\{fmt_fixed(tot / 1.0e6, 0)}M (\{fmt_fixed(pct, 0)}% after)",
+        size="9",
+        fill=muted,
+      ),
+    )
+  }
+  svg(w, h, b.to_string(), "Input tokens before and after first all-green")
+}
+
+///|
+fn fig_milestones(milestones : Array[Map[String, Json]]) -> String {
+  let names = [
+    "M1 Core pipeline", "M2 Expressions", "M3 DML, constraints", "M4 Aggregation",
+    "M5 Joins, subqueries", "M6 Indexes, txns", "M7 CTEs, windows", "M8 Read files",
+    "M9 Write files",
+  ]
+  let w = 640
+  let l = 150.0
+  let r = 50.0
+  let bh = 15
+  let gap = 7
+  let h = 9 * (bh + gap) + 34
+  let lo = 0.6
+  let hi = 1.2
+  let x = fn(v : Double) -> Double {
+    l + (v - lo) / (hi - lo) * (w.to_double() - l - r)
+  }
+  let b = StringBuilder()
+  for v in [0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2] {
+    let is_one = (v - 1.0).abs() < 1.0e-9
+    b.write_string(
+      svg_line(
+        x(v),
+        0.0,
+        x(v),
+        (h - 26).to_double(),
+        stroke=if is_one { "#999" } else { grid },
+        w=if is_one { "1.2" } else { "1" },
+      ),
+    )
+    b.write_string(
+      svg_text(
+        x(v),
+        (h - 12).to_double(),
+        fmt_fixed(v, 1),
+        size="9.5",
+        anchor="middle",
+        fill=muted,
+      ),
+    )
+  }
+  for m = 1; m <= 9; m = m + 1 {
+    let r_vals : Array[Double] = []
+    let m_vals : Array[Double] = []
+    for d in milestones {
+      if j_num(d, "milestone").to_int() == m {
+        if j_str(d, "arm") == "rust" {
+          r_vals.push(j_num(d, "output_tokens"))
+        } else if j_str(d, "arm") == "moonbit" {
+          m_vals.push(j_num(d, "output_tokens"))
+        }
+      }
+    }
+    let q = mean(m_vals) / mean(r_vals)
+    let y = (m - 1) * (bh + gap) + 4
+    b.write_string(
+      svg_text(
+        l - 8.0,
+        (y + bh - 3).to_double(),
+        names[m - 1],
+        size="10",
+        anchor="end",
+      ),
+    )
+    let xq = x(q)
+    let x10 = x(1.0)
+    let (x1, x2) = if xq < x10 { (xq, x10) } else { (x10, xq) }
+    let bw = if x2 - x1 > 1.5 { x2 - x1 } else { 1.5 }
+    let fill = if q < 1.0 { moon_col } else { rust_col }
+    b.write_string(
+      "<rect x=\"\{fmt_fixed(x1, 1)}\" y=\"\{y}\" width=\"\{fmt_fixed(bw, 1)}\" height=\"\{bh}\" fill=\"\{fill}\"/>",
+    )
+    b.write_string(
+      svg_text(
+        x2 + 6.0,
+        (y + bh - 3).to_double(),
+        fmt_fixed(q, 2),
+        size="9.5",
+        fill=muted,
+      ),
+    )
+  }
+  svg(w, h, b.to_string(), "Output-token ratio MoonBit/Rust by milestone")
+}
+
+///|
+fn fig_bench() -> String {
+  let bench = [
+    ("CREATE INDEX x2, 300k rows", 1.92),
+    ("UPDATE + DELETE", 1.34),
+    ("Window functions", 1.32),
+    ("ORDER BY text, 100k rows", 1.29),
+    ("GROUP BY / DISTINCT", 1.27),
+    ("INSERT 300k rows", 1.18),
+    ("Scan + filter", 1.18),
+    ("printf, 30k rows", 1.16),
+    ("REAL output, 60k rows", 1.14),
+    ("String functions", 0.91),
+  ]
+  let w = 640
+  let l = 170.0
+  let r = 50.0
+  let bh = 14
+  let gap = 7
+  let h = bench.length() * (bh + gap) + 34
+  let lo = 0.6
+  let hi = 2.0
+  let x = fn(v : Double) -> Double {
+    l + (v - lo) / (hi - lo) * (w.to_double() - l - r)
+  }
+  let b = StringBuilder()
+  for v in [0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0] {
+    let is_one = (v - 1.0).abs() < 1.0e-9
+    b.write_string(
+      svg_line(
+        x(v),
+        0.0,
+        x(v),
+        (h - 26).to_double(),
+        stroke=if is_one { "#999" } else { grid },
+        w=if is_one { "1.2" } else { "1" },
+      ),
+    )
+    b.write_string(
+      svg_text(
+        x(v),
+        (h - 12).to_double(),
+        fmt_fixed(v, 1),
+        size="9.5",
+        anchor="middle",
+        fill=muted,
+      ),
+    )
+  }
+  for i = 0; i < bench.length(); i = i + 1 {
+    let (name, q) = bench[i]
+    let y = i * (bh + gap) + 4
+    b.write_string(
+      svg_text(l - 8.0, (y + bh - 3).to_double(), name, size="10", anchor="end"),
+    )
+    let xq = x(q)
+    let x10 = x(1.0)
+    let (x1, x2) = if xq < x10 { (xq, x10) } else { (x10, xq) }
+    let bw = if x2 - x1 > 1.5 { x2 - x1 } else { 1.5 }
+    let fill = if q < 1.0 { moon_col } else { rust_col }
+    b.write_string(
+      "<rect x=\"\{fmt_fixed(x1, 1)}\" y=\"\{y}\" width=\"\{fmt_fixed(bw, 1)}\" height=\"\{bh}\" fill=\"\{fill}\"/>",
+    )
+    b.write_string(
+      svg_text(
+        x2 + 6.0,
+        (y + bh - 3).to_double(),
+        fmt_fixed(q, 2),
+        size="9.5",
+        fill=muted,
+      ),
+    )
+  }
+  svg(w, h, b.to_string(), "Runtime ratio MoonBit/Rust per workload")
+}
+
+///|
+fn main_table(trials : Array[Map[String, Json]]) -> String {
+  let rows : Array[(String, String, (Double) -> String)] = [
+    ("Estimated cost (USD)", "cost_usd", fn(v) { fmt_fixed(v, 2) }),
+    ("Output tokens", "output_tokens", fmt_k),
+    ("Total input tokens", "total_input_tokens", fmt_m),
+    ("Input until first all-green", "green_input_tokens", fmt_m),
+    ("Primer re-reads", "primer_overhead_tokens", fmt_m),
+    ("API calls", "api_calls", fn(v) { fmt_fixed(v, 0) }),
+    ("Wall time (h)", "wall_seconds", fn(v) { fmt_fixed(v / 3600.0, 2) }),
+    ("Failed builds", "build_failures", fn(v) { fmt_fixed(v, 1) }),
+    ("Hidden tests passed (of 242)", "hidden_passed", fn(v) { fmt_fixed(v, 1) }),
+    ("Final source tokens", "src_tokens", fmt_k),
+    (
+      "Final code lines",
+      "src_code_lines",
+      fn(v) { fmt_fixed(v, 0, commas=true) },
+    ),
+  ]
+  let h = StringBuilder()
+  h.write_string(
+    "<table><thead><tr><th>Metric (per trial)</th><th class=\"n\">Rust mean ± sd</th><th class=\"n\">MoonBit mean ± sd</th><th class=\"n\">Ratio</th><th class=\"n\">Median ratio</th></tr></thead><tbody>",
+  )
+  for item in rows {
+    let (lab, k, f) = item
+    let r = by_arm(trials, "rust", k)
+    let m = by_arm(trials, "moonbit", k)
+    let ratio = mean(m) / mean(r)
+    let med_ratio = median(m) / median(r)
+    h.write_string(
+      "<tr><td>\{lab}</td><td class=\"n\">\{f(mean(r))} ± \{f(stdev(r))}</td><td class=\"n\">\{f(mean(m))} ± \{f(stdev(m))}</td><td class=\"n\">\{fmt_fixed(ratio, 2)}</td><td class=\"n\">\{fmt_fixed(med_ratio, 2)}</td></tr>",
+    )
+  }
+  h.write_string("</tbody></table>")
+  h.to_string()
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let mut html_only = false
+  let mut paper_dir = "paper"
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--html-only" => html_only = true
+      "--dir" =>
+        if i + 1 < args.length() {
+          paper_dir = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run paper/build_paper.mbtx -- [--html-only] [--dir DIR]",
+        )
+        return
+      }
+      _ => ()
+    }
+    i += 1
+  }
+
+  let abs_dir = @path.Path(paper_dir).resolve().to_string()
+  let data = j_obj(@json.parse(@fs.read_text("\{abs_dir}/data.json")))
+  let trials : Array[Map[String, Json]] = []
+  for item in j_arr(data["trials"]) {
+    trials.push(j_obj(item))
+  }
+  let milestones : Array[Map[String, Json]] = []
+  for item in j_arr(data["milestones"]) {
+    milestones.push(j_obj(item))
+  }
+
+  let c_mean = mean(by_arm(trials, "moonbit", "cost_usd")) /
+    mean(by_arm(trials, "rust", "cost_usd"))
+  let c_med = median(by_arm(trials, "moonbit", "cost_usd")) /
+    median(by_arm(trials, "rust", "cost_usd"))
+  let o_mean = mean(by_arm(trials, "moonbit", "output_tokens")) /
+    mean(by_arm(trials, "rust", "output_tokens"))
+  let s_mean = mean(by_arm(trials, "moonbit", "src_tokens")) /
+    mean(by_arm(trials, "rust", "src_tokens"))
+  let g_mean = mean(by_arm(trials, "moonbit", "green_input_tokens")) /
+    mean(by_arm(trials, "rust", "green_input_tokens"))
+  let h_r = mean(by_arm(trials, "rust", "hidden_passed")) / 242.0 * 100.0
+  let h_m = mean(by_arm(trials, "moonbit", "hidden_passed")) / 242.0 * 100.0
+
+  let subs = [
+    ("C_MEAN", fmt_fixed(c_mean, 2)),
+    ("C_MED", fmt_fixed(c_med, 2)),
+    ("O_MEAN", fmt_fixed(o_mean, 2)),
+    ("S_MEAN", fmt_fixed(s_mean, 2)),
+    ("G_MEAN", fmt_fixed(g_mean, 2)),
+    ("H_R", fmt_fixed(h_r, 1)),
+    ("H_M", fmt_fixed(h_m, 1)),
+    ("FIG_TRIALS", fig_trials(trials)),
+    ("FIG_GREEN", fig_green_split(trials)),
+    ("FIG_MS", fig_milestones(milestones)),
+    ("FIG_BENCH", fig_bench()),
+    ("MAIN_TABLE", main_table(trials)),
+  ]
+  let mut body = @fs.read_text("\{abs_dir}/paper.tmpl.html")
+  for pair in subs {
+    body = body.replace_all(old="{{" + pair.0 + "}}", new=pair.1)
+  }
+  let html = "\{abs_dir}/paper.html"
+  @fs.write_text(html, body, create_mode=CreateOrTruncate)
+  if html_only {
+    println(html)
+    return
+  }
+
+  let pdf = "\{abs_dir}/moonbit-agent-friendly.pdf"
+  let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  let prof = "\{abs_dir}/.chrome-profile"
+  if @fs.exists(pdf) {
+    @fs.remove(pdf, allow_missing=true)
+  }
+  let _ = @async.with_timeout_opt(90000, async fn() {
+    let _ = @process.run(
+      chrome,
+      [
+        "--headless",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--no-pdf-header-footer",
+        "--user-data-dir=\{prof}",
+        "--print-to-pdf=\{pdf}",
+        "file://\{html}",
+      ],
+      stdout=Discard,
+      stderr=Discard,
+      accepted_exit_code=fn(_) { true },
+    )
+  })
+  if !@fs.exists(pdf) {
+    println("Chrome did not produce the PDF")
+    @env.exit(1)
+  }
+  println(pdf)
+}

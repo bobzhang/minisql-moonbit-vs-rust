@@ -1,0 +1,1014 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Extract every build/check/test-runner invocation from all transcripts, with
+/// parsed compiler diagnostics. Writes analysis/builds.json and
+/// analysis/bash_commands.json.
+///
+/// Usage: moon run analysis/scripts/extract_builds.mbtx -- [--runs DIR] [--analysis-dir DIR]
+fn expand_home(p : String) -> String {
+  if p.has_prefix("~/") {
+    match @env.get_env_var("HOME") {
+      Some(home) => "\{home}\{p[1:]}"
+      None => p
+    }
+  } else if p == "~" {
+    @env.get_env_var("HOME").unwrap_or(p)
+  } else {
+    p
+  }
+}
+
+///|
+fn is_space(c : Char) -> Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+///|
+fn is_digit(c : Char) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+///|
+fn is_word_char(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+  (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') ||
+  c == '_'
+}
+
+///|
+fn j_str(m : Map[String, Json], k : String) -> String {
+  match m.get(k) {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+fn j_bool(m : Map[String, Json], k : String) -> Bool {
+  match m.get(k) {
+    Some(True) => true
+    _ => false
+  }
+}
+
+///|
+fn head_chars(s : String, limit : Int32) -> String {
+  let chars = s.to_array()
+  if chars.length() <= limit {
+    s
+  } else {
+    String::from_array(chars[0:limit])
+  }
+}
+
+///|
+fn tail_chars(s : String, limit : Int32) -> String {
+  let chars = s.to_array()
+  if chars.length() <= limit {
+    s
+  } else {
+    String::from_array(chars[chars.length() - limit:])
+  }
+}
+
+///|
+fn text_of(content : Json?) -> String {
+  match content {
+    Some(String(s)) => s
+    Some(Array(arr)) => {
+      let parts : Array[String] = []
+      for item in arr {
+        match item {
+          Object(m) => parts.push(j_str(m, "text"))
+          _ => ()
+        }
+      }
+      parts.join("\n")
+    }
+    _ => ""
+  }
+}
+
+///|
+fn split_segments(cmd : String) -> Array[String] {
+  let chars = cmd.to_array()
+  let n = chars.length()
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let c = chars[i]
+    if c == ';' || c == '\n' {
+      out.push(buf.to_string())
+      buf.reset()
+      i += 1
+    } else if i + 1 < n &&
+      ((c == '&' && chars[i + 1] == '&') || (c == '|' && chars[i + 1] == '|')) {
+      out.push(buf.to_string())
+      buf.reset()
+      i += 2
+    } else if c == '|' {
+      out.push(buf.to_string())
+      buf.reset()
+      i += 1
+    } else {
+      buf.write_char(c)
+      i += 1
+    }
+  }
+  out.push(buf.to_string())
+  out
+}
+
+///|
+fn split_words(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  for c in s {
+    if is_space(c) {
+      if buf.to_string().length() > 0 {
+        out.push(buf.to_string())
+        buf.reset()
+      }
+    } else {
+      buf.write_char(c)
+    }
+  }
+  if buf.to_string().length() > 0 {
+    out.push(buf.to_string())
+  }
+  out
+}
+
+///|
+fn strip_leading_env(tokens : Array[String]) -> Array[String] {
+  let mut i = 0
+  while i < tokens.length() &&
+        tokens[i].contains("=") &&
+        !tokens[i].has_prefix("=") {
+    i += 1
+  }
+  let out : Array[String] = []
+  for j = i; j < tokens.length(); j = j + 1 {
+    out.push(tokens[j])
+  }
+  out
+}
+
+///|
+fn classify_command(cmd : String) -> String? {
+  let mut has_test = false
+  let mut has_build = false
+  for raw_seg in split_segments(cmd) {
+    let mut seg = raw_seg.trim().to_owned()
+    while seg.has_prefix("(") {
+      seg = seg[1:].to_owned()
+    }
+    seg = seg.trim().to_owned()
+    let mut toks = split_words(seg)
+    if toks.length() >= 2 && toks[0] == "time" {
+      let rest : Array[String] = []
+      for j = 1; j < toks.length(); j = j + 1 {
+        rest.push(toks[j])
+      }
+      toks = rest
+    } else if toks.length() >= 3 && toks[0] == "timeout" {
+      let rest : Array[String] = []
+      for j = 2; j < toks.length(); j = j + 1 {
+        rest.push(toks[j])
+      }
+      toks = rest
+    }
+    toks = strip_leading_env(toks)
+    if toks.is_empty() {
+      continue
+    }
+    let t0 = toks[0]
+    let is_test = if (t0 == "python" || t0 == "python3") && toks.length() >= 2 {
+      toks[1].has_suffix("run_tests.py")
+    } else {
+      t0.has_suffix("run_tests.py")
+    }
+    if is_test {
+      has_test = true
+    } else if t0 == "rustc" {
+      has_build = true
+    } else if (t0 == "cargo" || t0 == "moon") && toks.length() >= 2 {
+      let sub = toks[1]
+      if sub == "build" || sub == "check" || sub == "run" || sub == "test" {
+        has_build = true
+      }
+    }
+  }
+  if has_test {
+    Some("test")
+  } else if has_build {
+    Some("build")
+  } else {
+    None
+  }
+}
+
+///|
+fn has_build_fail(out : String) -> Bool {
+  if out.contains("could not compile") ||
+    out.contains("failed when checking") ||
+    out.contains("failed when building") {
+    return true
+  }
+  for lv in out.split("\n") {
+    let line = lv.to_owned()
+    let trimmed = line.trim_start().to_owned()
+    if trimmed.has_prefix("error: ") {
+      return true
+    }
+    if trimmed.has_prefix("error[E") {
+      let chars = trimmed.to_array()
+      let mut i = 7
+      while i < chars.length() && is_digit(chars[i]) {
+        i += 1
+      }
+      if i > 7 &&
+        i + 2 < chars.length() &&
+        chars[i] == ']' &&
+        chars[i + 1] == ':' &&
+        chars[i + 2] == ' ' {
+        return true
+      }
+    }
+    let chars = line.to_array()
+    let n = chars.length()
+    for i = 0; i + 12 < n; i = i + 1 {
+      if chars[i] == 'E' &&
+        chars[i + 1] == 'r' &&
+        chars[i + 2] == 'r' &&
+        chars[i + 3] == 'o' &&
+        chars[i + 4] == 'r' &&
+        chars[i + 5] == ':' &&
+        chars[i + 6] == ' ' &&
+        chars[i + 7] == '[' &&
+        is_digit(chars[i + 8]) &&
+        is_digit(chars[i + 9]) &&
+        is_digit(chars[i + 10]) &&
+        is_digit(chars[i + 11]) &&
+        chars[i + 12] == ']' {
+        return true
+      }
+    }
+    for i = 0; i < n; i = i + 1 {
+      if chars[i] >= '1' &&
+        chars[i] <= '9' &&
+        (i == 0 || !is_word_char(chars[i - 1])) {
+        let mut j = i + 1
+        while j < n && is_digit(chars[j]) {
+          j += 1
+        }
+        if j + 6 <= n &&
+          chars[j] == ' ' &&
+          chars[j + 1] == 'e' &&
+          chars[j + 2] == 'r' &&
+          chars[j + 3] == 'r' &&
+          chars[j + 4] == 'o' &&
+          chars[j + 5] == 'r' {
+          let after = if j + 6 < n && chars[j + 6] == 's' {
+            j + 7
+          } else {
+            j + 6
+          }
+          if after >= n || !is_word_char(chars[after]) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+///|
+fn has_line_prefix(s : String, prefix : String) -> Bool {
+  for lv in s.split("\n") {
+    if lv.has_prefix(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+struct Diag {
+  sev : String
+  code : String
+  mut msg : String
+  mut file : String?
+  mut line : Int32?
+  mut src : String
+  labels : Array[String]
+  include_labels : Bool
+}
+
+///|
+fn diag_to_json(d : Diag) -> Json {
+  let obj : Map[String, Json] = Map([])
+  obj["sev"] = Json::string(d.sev)
+  obj["code"] = Json::string(d.code)
+  obj["msg"] = Json::string(d.msg)
+  obj["file"] = match d.file {
+    Some(f) => Json::string(f)
+    None => Json::null()
+  }
+  obj["line"] = match d.line {
+    Some(l) => Json::number(l.to_double())
+    None => Json::null()
+  }
+  obj["src"] = Json::string(d.src)
+  if d.include_labels {
+    let ls : Array[Json] = []
+    for l in d.labels {
+      ls.push(Json::string(l))
+    }
+    obj["labels"] = Json::array(ls)
+  }
+  Json::object(obj)
+}
+
+///|
+fn match_mb_hdr(line : String) -> (String, String)? {
+  let t = line.trim().to_owned()
+  let (sev, rest) = if t.has_prefix("Error: [") {
+    ("error", t[8:].to_owned())
+  } else if t.has_prefix("Warning: [") {
+    ("warning", t[10:].to_owned())
+  } else {
+    return None
+  }
+  let chars = rest.to_array()
+  if chars.length() == 5 &&
+    is_digit(chars[0]) &&
+    is_digit(chars[1]) &&
+    is_digit(chars[2]) &&
+    is_digit(chars[3]) &&
+    chars[4] == ']' {
+    Some((sev, String::from_array(chars[0:4])))
+  } else {
+    None
+  }
+}
+
+///|
+fn parse_file_line_col(inner : String) -> (String, Int32)? {
+  let trimmed = inner.trim().to_owned()
+  // Find last `:` (col), then second-to-last `:` (line)
+  let chars = trimmed.to_array()
+  let n = chars.length()
+  let mut c2 = -1
+  for i = n - 1; i >= 0; i = i - 1 {
+    if chars[i] == ':' {
+      c2 = i
+      break
+    }
+  }
+  if c2 <= 0 {
+    return None
+  }
+  let mut c1 = -1
+  for i = c2 - 1; i >= 0; i = i - 1 {
+    if chars[i] == ':' {
+      c1 = i
+      break
+    }
+  }
+  if c1 <= 0 {
+    return None
+  }
+  let fpath = String::from_array(chars[0:c1])
+  let line_str = String::from_array(chars[c1 + 1:c2])
+  let ln = @string.parse_int(line_str) catch { _ => return None }
+  let base = @path.Path(fpath).basename().to_owned()
+  Some((base, ln))
+}
+
+///|
+fn parse_mb_loc(line : String) -> (String, Int32)? {
+  match line.find("╭─[") {
+    Some(idx) => {
+      let after = line[idx + 3:].to_owned()
+      match after.find("]") {
+        Some(end) => parse_file_line_col(after[:end].to_owned())
+        None => None
+      }
+    }
+    None => None
+  }
+}
+
+///|
+fn parse_mb_msg(line : String) -> String? {
+  match line.find("╰─") {
+    Some(idx) => {
+      let chars = line[idx + 1:].to_owned().to_array()
+      let mut i = 0
+      while i < chars.length() && chars[i] == '─' {
+        i += 1
+      }
+      if i == 0 {
+        return None
+      }
+      if i < chars.length() && chars[i] == ' ' {
+        i += 1
+      }
+      Some(String::from_array(chars[i:]).trim().to_owned())
+    }
+    None => None
+  }
+}
+
+///|
+fn is_mb_end_box(line : String) -> Bool {
+  let t = line.trim().to_owned()
+  if !t.has_suffix("╯") {
+    return false
+  }
+  let chars = t.to_array()
+  for i = 0; i < chars.length() - 1; i = i + 1 {
+    if chars[i] != '─' {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn parse_mb_src(line : String) -> String? {
+  let chars = line.to_array()
+  let n = chars.length()
+  let mut i = 0
+  while i < n && is_space(chars[i]) {
+    i += 1
+  }
+  let d0 = i
+  while i < n && is_digit(chars[i]) {
+    i += 1
+  }
+  if i == d0 {
+    return None
+  }
+  while i < n && is_space(chars[i]) {
+    i += 1
+  }
+  if i < n && chars[i] == '│' {
+    i += 1
+    if i < n && chars[i] == ' ' {
+      i += 1
+    }
+    Some(String::from_array(chars[i:]).trim().to_owned())
+  } else {
+    None
+  }
+}
+
+///|
+fn parse_moon(out : String) -> Array[Diag] {
+  let diags : Array[Diag] = []
+  let mut cur : Diag? = None
+  let mut in_msg = false
+  for lv in out.split("\n") {
+    let line = lv.to_owned()
+    let hdr = match_mb_hdr(line)
+    if hdr is Some(_) ||
+      line.has_prefix("Failed with") ||
+      line.has_prefix("Error: failed when") {
+      match cur {
+        Some(d) => diags.push(d)
+        None => ()
+      }
+      cur = None
+      in_msg = false
+      match hdr {
+        Some((sev, code)) =>
+          cur = Some({
+            sev,
+            code,
+            msg: "",
+            file: None,
+            line: None,
+            src: "",
+            labels: [],
+            include_labels: false,
+          })
+        None => ()
+      }
+      continue
+    }
+    let d = match cur {
+      Some(x) => x
+      None => continue
+    }
+    if d.file is None {
+      match parse_mb_loc(line) {
+        Some((f, l)) => {
+          d.file = Some(f)
+          d.line = Some(l)
+          continue
+        }
+        None => ()
+      }
+    }
+    if in_msg {
+      if is_mb_end_box(line) {
+        in_msg = false
+      } else {
+        d.msg = "\{d.msg}\n\{line.trim().to_owned()}"
+      }
+      continue
+    }
+    match parse_mb_msg(line) {
+      Some(m) => {
+        d.msg = m
+        in_msg = true
+        continue
+      }
+      None => ()
+    }
+    if d.src.length() == 0 {
+      match parse_mb_src(line) {
+        Some(s) => d.src = s
+        None => ()
+      }
+    }
+  }
+  match cur {
+    Some(d) => diags.push(d)
+    None => ()
+  }
+  for d in diags {
+    d.msg = head_chars(d.msg.trim().to_owned(), 600)
+  }
+  diags
+}
+
+///|
+fn match_rs_hdr(line : String) -> (String, String, String)? {
+  let (sev, rest) = if line.has_prefix("error") {
+    ("error", line[5:].to_owned())
+  } else if line.has_prefix("warning") {
+    ("warning", line[7:].to_owned())
+  } else {
+    return None
+  }
+  if rest.has_prefix(": ") {
+    return Some((sev, "", rest[2:].trim().to_owned()))
+  }
+  if rest.has_prefix("[E") {
+    let chars = rest.to_array()
+    if chars.length() >= 9 &&
+      is_digit(chars[2]) &&
+      is_digit(chars[3]) &&
+      is_digit(chars[4]) &&
+      is_digit(chars[5]) &&
+      chars[6] == ']' &&
+      chars[7] == ':' &&
+      chars[8] == ' ' {
+      let code = String::from_array(chars[1:6])
+      let msg = String::from_array(chars[9:]).trim().to_owned()
+      return Some((sev, code, msg))
+    }
+  }
+  None
+}
+
+///|
+fn parse_rs_src(line : String) -> String? {
+  let chars = line.to_array()
+  let n = chars.length()
+  let mut i = 0
+  while i < n && is_space(chars[i]) {
+    i += 1
+  }
+  let d0 = i
+  while i < n && is_digit(chars[i]) {
+    i += 1
+  }
+  if i == d0 {
+    return None
+  }
+  while i < n && is_space(chars[i]) {
+    i += 1
+  }
+  if i < n && chars[i] == '|' {
+    i += 1
+    while i < n && is_space(chars[i]) {
+      i += 1
+    }
+    Some(String::from_array(chars[i:]).trim().to_owned())
+  } else {
+    None
+  }
+}
+
+///|
+fn parse_rs_label(line : String) -> String? {
+  let t = line.trim_start().to_owned()
+  if !t.has_prefix("|") {
+    return None
+  }
+  let chars = t[1:].to_owned().to_array()
+  let n = chars.length()
+  let mut i = 0
+  while i < n && is_space(chars[i]) {
+    i += 1
+  }
+  let c0 = i
+  while i < n && (chars[i] == '^' || chars[i] == '-') {
+    i += 1
+  }
+  if i == c0 {
+    return None
+  }
+  let rest = String::from_array(chars[i:]).trim().to_owned()
+  if rest.length() > 0 {
+    Some(rest)
+  } else {
+    None
+  }
+}
+
+///|
+fn is_rs_summary_msg(msg : String) -> Bool {
+  if msg.has_prefix("could not compile") || msg.has_prefix("aborting due to") {
+    return true
+  }
+  if msg.has_prefix("`") &&
+    msg.contains("` (bin ") &&
+    msg.contains(") generated") {
+    return true
+  }
+  if msg.contains("generated ") &&
+    (msg.contains(" warning") || msg.contains(" warnings")) {
+    return true
+  }
+  false
+}
+
+///|
+fn parse_rust(out : String) -> Array[Diag] {
+  let diags : Array[Diag] = []
+  let mut cur : Diag? = None
+  for lv in out.split("\n") {
+    let line = lv.to_owned()
+    match match_rs_hdr(line) {
+      Some((sev, code, msg)) => {
+        match cur {
+          Some(d) => diags.push(d)
+          None => ()
+        }
+        cur = Some({
+          sev,
+          code,
+          msg,
+          file: None,
+          line: None,
+          src: "",
+          labels: [],
+          include_labels: true,
+        })
+        continue
+      }
+      None => ()
+    }
+    let d = match cur {
+      Some(x) => x
+      None => continue
+    }
+    let trimmed = line.trim_start().to_owned()
+    if d.file is None && trimmed.has_prefix("--> ") {
+      match parse_file_line_col(trimmed[4:].to_owned()) {
+        Some((f, l)) => {
+          d.file = Some(f)
+          d.line = Some(l)
+          continue
+        }
+        None => ()
+      }
+    }
+    match parse_rs_src(line) {
+      Some(s) => {
+        if d.src.length() == 0 && s.length() > 0 {
+          d.src = s
+        }
+        continue
+      }
+      None => ()
+    }
+    match parse_rs_label(line) {
+      Some(lab) => d.labels.push(lab)
+      None =>
+        if trimmed.has_prefix("= help: ") || trimmed.has_prefix("= note: ") {
+          d.labels.push(line.trim().to_owned())
+        }
+    }
+  }
+  match cur {
+    Some(d) => diags.push(d)
+    None => ()
+  }
+  let out_d : Array[Diag] = []
+  for d in diags {
+    if is_rs_summary_msg(d.msg) {
+      continue
+    }
+    while d.labels.length() > 6 {
+      let _ = d.labels.pop()
+    }
+    out_d.push(d)
+  }
+  out_d
+}
+
+///|
+async fn read_transcript_text(path : String) -> String {
+  if path.has_suffix(".gz") {
+    let r = @process.run("gzip", ["-dc", path], stdout=Collect)
+    @utf8.decode_lossy(r.stdout_binary())
+  } else {
+    @utf8.decode_lossy(@fs.read_binary(path))
+  }
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let mut runs_opt : String? = None
+  let mut analysis_dir = "analysis"
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--runs" | "--runs-dir" =>
+        if i + 1 < args.length() {
+          runs_opt = Some(expand_home(args[i + 1]))
+          i += 1
+        }
+      "--analysis-dir" | "--dir" =>
+        if i + 1 < args.length() {
+          analysis_dir = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run analysis/scripts/extract_builds.mbtx -- [--runs DIR] [--analysis-dir DIR]",
+        )
+        return
+      }
+      _ => ()
+    }
+    i += 1
+  }
+
+  let runs_dir = match runs_opt {
+    Some(r) => r
+    None => {
+      let live = expand_home("~/minisql-bench-runs")
+      if @fs.exists(live) {
+        live
+      } else {
+        "runs"
+      }
+    }
+  }
+
+  let builds : Array[Json] = []
+  let bash : Array[Json] = []
+  let counts : Map[String, (Int32, Int32, Int32)] = Map([
+    ("rust", (0, 0, 0)),
+    ("moonbit", (0, 0, 0)),
+  ])
+
+  let trial_dirs = @fs.readdir(runs_dir)
+  trial_dirs.sort_by(fn(a, b) { a.lexical_compare(b) })
+  for trial in trial_dirs {
+    let tpath = "\{runs_dir}/\{trial}"
+    if @fs.kind(tpath) != Directory {
+      continue
+    }
+    let rec_live = "\{tpath}/records"
+    let rec = if @fs.exists(rec_live) && @fs.kind(rec_live) == Directory {
+      rec_live
+    } else {
+      tpath
+    }
+    let lang = if trial.has_prefix("moonbit") { "moonbit" } else { "rust" }
+    let mdirs = @fs.readdir(rec)
+    mdirs.sort_by(fn(a, b) { a.lexical_compare(b) })
+    for m in mdirs {
+      let mc = m.to_array()
+      if !(mc.length() == 3 &&
+        mc[0] == 'm' &&
+        is_digit(mc[1]) &&
+        is_digit(mc[2])) {
+        continue
+      }
+      let mpath = "\{rec}/\{m}"
+      if @fs.kind(mpath) != Directory {
+        continue
+      }
+      let sfiles = @fs.readdir(mpath)
+      sfiles.sort_by(fn(a, b) { a.lexical_compare(b) })
+      for sf in sfiles {
+        if !(sf.has_prefix("session-") &&
+          (sf.has_suffix(".jsonl") || sf.has_suffix(".jsonl.gz"))) {
+          continue
+        }
+        let sname = if sf.has_suffix(".gz") {
+          sf[:sf.length() - 3].to_owned()
+        } else {
+          sf
+        }
+        let text = read_transcript_text("\{mpath}/\{sf}")
+        let uses : Map[String, (Int32, String, Json)] = Map([])
+        let mut step = 0
+        for lv in text.split("\n") {
+          if lv.trim().length() == 0 {
+            continue
+          }
+          let ev = match (@json.parse(lv) catch { _ => continue }) {
+            Object(m) => m
+            _ => continue
+          }
+          let ev_type = j_str(ev, "type")
+          if ev_type == "assistant" {
+            match ev.get("message") {
+              Some(Object(msg)) =>
+                match msg.get("content") {
+                  Some(Array(items)) =>
+                    for ci in items {
+                      match ci {
+                        Object(c) if j_str(c, "type") == "tool_use" => {
+                          step += 1
+                          uses[j_str(c, "id")] = (
+                            step,
+                            j_str(c, "name"),
+                            c.get("input").unwrap_or(Json::null()),
+                          )
+                        }
+                        _ => ()
+                      }
+                    }
+                  _ => ()
+                }
+              _ => ()
+            }
+          } else if ev_type == "user" {
+            match ev.get("message") {
+              Some(Object(msg)) =>
+                match msg.get("content") {
+                  Some(Array(items)) =>
+                    for ci in items {
+                      let c = match ci {
+                        Object(cm) if j_str(cm, "type") == "tool_result" => cm
+                        _ => continue
+                      }
+                      let (ustep, uname, uinp) = match
+                        uses.get(j_str(c, "tool_use_id")) {
+                        Some(u) => u
+                        None => continue
+                      }
+                      let out = text_of(c.get("content"))
+                      let is_err = j_bool(c, "is_error")
+                      if uname != "Bash" {
+                        let bo : Map[String, Json] = Map([])
+                        bo["trial"] = Json::string(trial)
+                        bo["lang"] = Json::string(lang)
+                        bo["m"] = Json::string(m)
+                        bo["session"] = Json::string(sname)
+                        bo["step"] = Json::number(ustep.to_double())
+                        bo["tool"] = Json::string(uname)
+                        bo["cmd"] = Json::string(
+                          head_chars(uinp.stringify(), 4000),
+                        )
+                        bo["out"] = Json::string(head_chars(out, 3000))
+                        bo["is_error"] = Json::boolean(is_err)
+                        bash.push(Json::object(bo))
+                        continue
+                      }
+                      let cmd = match uinp {
+                        Object(im) => j_str(im, "command")
+                        _ => ""
+                      }
+                      let cmd_len = cmd.to_array().length()
+                      let out_len = out.to_array().length()
+                      let cmd_clip = if cmd_len <= 6000 {
+                        cmd
+                      } else {
+                        "\{head_chars(cmd, 4000)}\n[...]\n\{tail_chars(cmd, 2000)}"
+                      }
+                      let bo : Map[String, Json] = Map([])
+                      bo["trial"] = Json::string(trial)
+                      bo["lang"] = Json::string(lang)
+                      bo["m"] = Json::string(m)
+                      bo["session"] = Json::string(sname)
+                      bo["step"] = Json::number(ustep.to_double())
+                      bo["tool"] = Json::string("Bash")
+                      bo["cmd"] = Json::string(cmd_clip)
+                      bo["cmd_chars"] = Json::number(cmd_len.to_double())
+                      bo["out"] = Json::string(head_chars(out, 6000))
+                      bo["out_chars"] = Json::number(out_len.to_double())
+                      bo["is_error"] = Json::boolean(is_err)
+                      bash.push(Json::object(bo))
+                      let kind = match classify_command(cmd) {
+                        Some(k) => k
+                        None => continue
+                      }
+                      let failed = if kind == "test" {
+                        has_line_prefix(out, "BUILD FAILED")
+                      } else {
+                        has_build_fail(out)
+                      }
+                      let diags = if lang == "moonbit" {
+                        parse_moon(out)
+                      } else {
+                        parse_rust(out)
+                      }
+                      let mut n_err = 0
+                      let mut n_warn = 0
+                      let diags_j : Array[Json] = []
+                      for d in diags {
+                        if d.sev == "error" {
+                          n_err += 1
+                        } else if d.sev == "warning" {
+                          n_warn += 1
+                        }
+                        diags_j.push(diag_to_json(d))
+                      }
+                      let cmd_b = if cmd_len <= 3000 {
+                        cmd
+                      } else {
+                        "\{head_chars(cmd, 1500)}\n[...]\n\{tail_chars(cmd, 1500)}"
+                      }
+                      let bobj : Map[String, Json] = Map([])
+                      bobj["trial"] = Json::string(trial)
+                      bobj["lang"] = Json::string(lang)
+                      bobj["m"] = Json::string(m)
+                      bobj["session"] = Json::string(sname)
+                      bobj["step"] = Json::number(ustep.to_double())
+                      bobj["kind"] = Json::string(kind)
+                      bobj["failed"] = Json::boolean(failed)
+                      bobj["cmd"] = Json::string(cmd_b)
+                      bobj["out_chars"] = Json::number(out_len.to_double())
+                      bobj["n_err"] = Json::number(n_err.to_double())
+                      bobj["n_warn"] = Json::number(n_warn.to_double())
+                      bobj["diags"] = Json::array(diags_j)
+                      bobj["out"] = Json::string(
+                        if failed {
+                          out
+                        } else {
+                          head_chars(out, 1500)
+                        },
+                      )
+                      builds.push(Json::object(bobj))
+                      let (cb, cf, cfe) = counts[lang]
+                      counts[lang] = (
+                        cb + 1,
+                        cf + (if failed { 1 } else { 0 }),
+                        cfe + (if failed && n_err > 0 { 1 } else { 0 }),
+                      )
+                    }
+                  _ => ()
+                }
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @fs.mkdir(analysis_dir, recursive=true, allow_existing=true)
+  @fs.write_text(
+    "\{analysis_dir}/builds.json",
+    Json::array(builds).stringify(indent=1),
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    "\{analysis_dir}/bash_commands.json",
+    Json::array(bash).stringify(indent=0),
+    create_mode=CreateOrTruncate,
+  )
+  for lang in ["rust", "moonbit"] {
+    let (cb, cf, cfe) = counts[lang]
+    println(
+      "\{lang} builds \{cb} failed \{cf} failed-with-parsed-errors \{cfe}",
+    )
+  }
+}

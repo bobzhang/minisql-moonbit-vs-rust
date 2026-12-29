@@ -1,0 +1,249 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// For each failed build, print the agent's next text/thinking and next
+/// command (to see how it diagnosed the error).
+///
+/// Usage: moon run analysis/scripts/followups.mbtx -- <moonbit|rust> [--runs DIR] [--analysis-dir DIR]
+fn expand_home(p : String) -> String {
+  if p.has_prefix("~/") {
+    match @env.get_env_var("HOME") {
+      Some(home) => "\{home}\{p[1:]}"
+      None => p
+    }
+  } else if p == "~" {
+    @env.get_env_var("HOME").unwrap_or(p)
+  } else {
+    p
+  }
+}
+
+///|
+fn j_str(m : Map[String, Json], k : String) -> String {
+  match m.get(k) {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+fn j_int(m : Map[String, Json], k : String) -> Int32 {
+  match m.get(k) {
+    Some(Number(n, ..)) => n.to_int()
+    _ => 0
+  }
+}
+
+///|
+fn j_bool(m : Map[String, Json], k : String) -> Bool {
+  match m.get(k) {
+    Some(True) => true
+    _ => false
+  }
+}
+
+///|
+fn head_chars(s : String, limit : Int32) -> String {
+  let chars = s.to_array()
+  if chars.length() <= limit {
+    s
+  } else {
+    String::from_array(chars[0:limit])
+  }
+}
+
+///|
+async fn read_session(
+  runs_opt : String?,
+  trial : String,
+  m : String,
+  session : String,
+) -> String {
+  let candidates : Array[String] = []
+  match runs_opt {
+    Some(r) => {
+      candidates.push("\{r}/\{trial}/records/\{m}/\{session}")
+      candidates.push("\{r}/\{trial}/records/\{m}/\{session}.gz")
+      candidates.push("\{r}/\{trial}/\{m}/\{session}")
+      candidates.push("\{r}/\{trial}/\{m}/\{session}.gz")
+    }
+    None => {
+      let live = expand_home("~/minisql-bench-runs")
+      candidates.push("\{live}/\{trial}/records/\{m}/\{session}")
+      candidates.push("\{live}/\{trial}/records/\{m}/\{session}.gz")
+      candidates.push("runs/\{trial}/\{m}/\{session}")
+      candidates.push("runs/\{trial}/\{m}/\{session}.gz")
+    }
+  }
+  for path in candidates {
+    if @fs.exists(path) {
+      if path.has_suffix(".gz") {
+        let r = @process.run("gzip", ["-dc", path], stdout=Collect)
+        return @utf8.decode_lossy(r.stdout_binary())
+      } else {
+        return @utf8.decode_lossy(@fs.read_binary(path))
+      }
+    }
+  }
+  abort("session transcript not found for \{trial}/\{m}/\{session}")
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let mut lang = ""
+  let mut runs_opt : String? = None
+  let mut analysis_dir = "analysis"
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--runs" | "--runs-dir" =>
+        if i + 1 < args.length() {
+          runs_opt = Some(expand_home(args[i + 1]))
+          i += 1
+        }
+      "--analysis-dir" | "--dir" =>
+        if i + 1 < args.length() {
+          analysis_dir = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run analysis/scripts/followups.mbtx -- <moonbit|rust> [--runs DIR] [--analysis-dir DIR]",
+        )
+        return
+      }
+      a => if lang.length() == 0 { lang = a }
+    }
+    i += 1
+  }
+  if lang.length() == 0 {
+    println(
+      "Usage: moon run analysis/scripts/followups.mbtx -- <moonbit|rust> [--runs DIR] [--analysis-dir DIR]",
+    )
+    @env.exit(2)
+  }
+
+  let builds = match @json.parse(@fs.read_text("\{analysis_dir}/builds.json")) {
+    Array(a) => a
+    _ => abort("expected JSON array in builds.json")
+  }
+  let cache : Map[String, String] = Map([])
+  let mut n = 0
+  for item in builds {
+    let x = match item {
+      Object(m) => m
+      _ => continue
+    }
+    if j_str(x, "lang") != lang || !j_bool(x, "failed") {
+      continue
+    }
+    n += 1
+    let trial = j_str(x, "trial")
+    let m = j_str(x, "m")
+    let session = j_str(x, "session")
+    let target_step = j_int(x, "step")
+    let ckey = "\{trial}/\{m}/\{session}"
+    let text = match cache.get(ckey) {
+      Some(t) => t
+      None => {
+        let t = read_session(runs_opt, trial, m, session)
+        cache[ckey] = t
+        t
+      }
+    }
+    let mut step = 0
+    let mut found = false
+    let texts : Array[String] = []
+    let nxt : Array[String] = []
+    for lv in text.split("\n") {
+      if lv.trim().length() == 0 {
+        continue
+      }
+      let ev = match (@json.parse(lv) catch { _ => continue }) {
+        Object(m) => m
+        _ => continue
+      }
+      if j_str(ev, "type") != "assistant" {
+        continue
+      }
+      match ev.get("message") {
+        Some(Object(msg)) =>
+          match msg.get("content") {
+            Some(Array(items)) =>
+              for ci in items {
+                match ci {
+                  Object(c) => {
+                    let ct = j_str(c, "type")
+                    if ct == "tool_use" {
+                      step += 1
+                      if found && nxt.length() < 2 {
+                        let cmd_str = match c.get("input") {
+                          Some(Object(inp)) =>
+                            match inp.get("command") {
+                              Some(String(s)) => s
+                              _ => Json::object(inp).stringify()
+                            }
+                          Some(other) => other.stringify()
+                          None => "{}"
+                        }
+                        nxt.push(
+                          head_chars(cmd_str, 300).replace_all(
+                            old="\n",
+                            new=" ⏎ ",
+                          ),
+                        )
+                      }
+                      if step == target_step {
+                        found = true
+                      }
+                    } else if found &&
+                      nxt.is_empty() &&
+                      (ct == "text" || ct == "thinking") {
+                      let raw = {
+                        let t1 = j_str(c, "text")
+                        if t1.length() > 0 {
+                          t1
+                        } else {
+                          j_str(c, "thinking")
+                        }
+                      }
+                      let trimmed = raw.trim().to_owned()
+                      if trimmed.length() > 0 {
+                        texts.push(
+                          head_chars(trimmed, 500).replace_all(
+                            old="\n",
+                            new=" ",
+                          ),
+                        )
+                      }
+                    }
+                  }
+                  _ => ()
+                }
+              }
+            _ => ()
+          }
+        _ => ()
+      }
+      if nxt.length() >= 2 {
+        break
+      }
+    }
+    println("#\{n} \{trial} \{m} step\{target_step}")
+    for t in texts {
+      println("   TEXT: \{t}")
+    }
+    for c in nxt {
+      println("   NEXT: \{c}")
+    }
+  }
+}

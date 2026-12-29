@@ -1,0 +1,655 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/math",
+}
+----
+
+///|
+/// Compare the same components between rust-t1 and moonbit-t1: size and the
+/// constructs that account for the difference. Writes analysis/code_shape.json.
+///
+/// Usage: moon run analysis/scripts/code_shape.mbtx -- [--runs DIR] [--out FILE]
+fn expand_home(p : String) -> String {
+  if p.has_prefix("~/") {
+    match @env.get_env_var("HOME") {
+      Some(home) => "\{home}\{p[1:]}"
+      None => p
+    }
+  } else if p == "~" {
+    @env.get_env_var("HOME").unwrap_or(p)
+  } else {
+    p
+  }
+}
+
+///|
+fn is_word_char(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+  (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') ||
+  c == '_'
+}
+
+///|
+fn is_lower_alpha(c : Char) -> Bool {
+  c >= 'a' && c <= 'z'
+}
+
+///|
+fn is_space(c : Char) -> Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+///|
+fn round_half_even(x : Double) -> Int64 {
+  let f = @math.floor(x)
+  let diff = x - f
+  if diff < 0.5 {
+    f.to_int64()
+  } else if diff > 0.5 {
+    (f + 1.0).to_int64()
+  } else {
+    let fi = f.to_int64()
+    if fi % 2L == 0L {
+      fi
+    } else {
+      fi + 1L
+    }
+  }
+}
+
+///|
+fn round2(x : Double) -> Double {
+  round_half_even(x * 100.0).to_double() / 100.0
+}
+
+///|
+fn match_lit(chars : Array[Char], pos : Int32, lit : String) -> Int32? {
+  let w = lit.to_array()
+  if pos + w.length() > chars.length() {
+    return None
+  }
+  for k = 0; k < w.length(); k = k + 1 {
+    if chars[pos + k] != w[k] {
+      return None
+    }
+  }
+  Some(pos + w.length())
+}
+
+///|
+fn match_word(chars : Array[Char], pos : Int32, word : String) -> Int32? {
+  if pos > 0 && is_word_char(chars[pos - 1]) {
+    return None
+  }
+  match match_lit(chars, pos, word) {
+    Some(end) =>
+      if end < chars.length() && is_word_char(chars[end]) {
+        None
+      } else {
+        Some(end)
+      }
+    None => None
+  }
+}
+
+///|
+fn count_matches(
+  text : String,
+  matcher : (Array[Char], Int32) -> Int32?,
+) -> Int32 {
+  let chars = text.to_array()
+  let n = chars.length()
+  let mut count = 0
+  let mut i = 0
+  while i < n {
+    match matcher(chars, i) {
+      Some(end) if end > i => {
+        count += 1
+        i = end
+      }
+      _ => i += 1
+    }
+  }
+  count
+}
+
+///|
+fn count_lines_matching(code : String, pred : (String) -> Bool) -> Int32 {
+  let mut n = 0
+  for lv in code.split("\n") {
+    if pred(lv.to_owned()) {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+fn is_closing_brace_only(line : String) -> Bool {
+  let t = line.trim().to_owned()
+  let chars = t.to_array()
+  let n = chars.length()
+  if n == 0 {
+    return false
+  }
+  let mut end = n
+  if chars[end - 1] == ';' || chars[end - 1] == ',' {
+    end -= 1
+  }
+  if end == 0 {
+    return false
+  }
+  for i = 0; i < end; i = i + 1 {
+    let c = chars[i]
+    if c != '}' && c != ']' && c != ')' {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Matches `re.findall(r"^\s+\w+ : [^=]*,\s*$", code, re.M)` (greedy across lines).
+fn count_multiline_sig_blocks(code : String) -> Int32 {
+  let chars = code.to_array()
+  let n = chars.length()
+  let mut count = 0
+  let mut i = 0
+  while i < n {
+    if i > 0 && chars[i - 1] != '\n' {
+      i += 1
+      continue
+    }
+    let mut j = i
+    while j < n && is_space(chars[j]) {
+      j += 1
+    }
+    if j == i || j >= n {
+      i += 1
+      continue
+    }
+    let wstart = j
+    while j < n && is_word_char(chars[j]) {
+      j += 1
+    }
+    if j == wstart {
+      i += 1
+      continue
+    }
+    match match_lit(chars, j, " : ") {
+      Some(after_colon) => {
+        // Scan up to the next '=' or EOF, tracking the furthest valid `,\s*$` end.
+        let mut limit = after_colon
+        while limit < n && chars[limit] != '=' {
+          limit += 1
+        }
+        let mut best_end = -1
+        for k = after_colon; k < limit; k = k + 1 {
+          if chars[k] == ',' {
+            let mut m = k + 1
+            while m < limit && is_space(chars[m]) {
+              if chars[m] == '\n' {
+                best_end = m
+              }
+              m += 1
+            }
+            if m == n || (m < n && chars[m] == '\n') {
+              best_end = m
+            }
+          }
+        }
+        if best_end >= 0 {
+          count += 1
+          i = if best_end > i { best_end } else { i + 1 }
+        } else {
+          i += 1
+        }
+      }
+      None => i += 1
+    }
+  }
+  count
+}
+
+///|
+fn rust_stats(text : String) -> Map[String, Json] {
+  let lines : Array[String] = []
+  for lv in text.split("\n") {
+    lines.push(lv.to_owned())
+  }
+  let nb : Array[String] = []
+  let mut com_count = 0
+  let code_lines_arr : Array[String] = []
+  for l in lines {
+    let t = l.trim().to_owned()
+    if t.length() > 0 {
+      nb.push(l)
+      if t.has_prefix("//") && !t.has_prefix("///|") {
+        com_count += 1
+      } else {
+        code_lines_arr.push(l)
+      }
+    }
+  }
+  let code = code_lines_arr.join("\n")
+  let no_indent = StringBuilder()
+  for idx = 0; idx < code_lines_arr.length(); idx = idx + 1 {
+    if idx > 0 {
+      no_indent.write_char('\n')
+    }
+    no_indent.write_string(code_lines_arr[idx].trim_start().to_owned())
+  }
+  let m : Map[String, Json] = Map([])
+  let code_n = nb.length() - com_count
+  m["nonblank_lines"] = Json::number(nb.length().to_double())
+  m["comment_lines"] = Json::number(com_count.to_double())
+  m["code_lines"] = Json::number(code_n.to_double())
+  m["chars_code"] = Json::number(code.length().to_double())
+  m["approx_tokens_code"] = Json::number(
+    round_half_even(code.length().to_double() / 4.0).to_double(),
+  )
+  m["chars_code_no_indent"] = Json::number(
+    no_indent.to_string().length().to_double(),
+  )
+  m["try_?"] = Json::number(
+    count_matches(code, fn(c, p) {
+      if c[p] == '?' && p + 1 < c.length() {
+        let nx = c[p + 1]
+        if nx == ';' || nx == '.' || nx == ')' || nx == ',' || is_space(nx) {
+          return Some(p + 1)
+        }
+      }
+      None
+    }).to_double(),
+  )
+  m["Ok(/Err(/Some("] = Json::number(
+    count_matches(code, fn(c, p) {
+      if p > 0 && is_word_char(c[p - 1]) {
+        return None
+      }
+      match match_lit(c, p, "Ok(") {
+        Some(e) => Some(e)
+        None => match_lit(c, p, "Err(")
+      }
+    }).to_double(),
+  )
+  m["Result<"] = Json::number(
+    count_matches(code, fn(c, p) {
+      if p > 0 && is_word_char(c[p - 1]) {
+        return None
+      }
+      match_lit(c, p, "Result<")
+    }).to_double(),
+  )
+  m["& borrow/ref"] = Json::number(
+    count_matches(code, fn(c, p) {
+      if c[p] == '&' && !(p + 1 < c.length() && c[p + 1] == '&') {
+        Some(p + 1)
+      } else {
+        None
+      }
+    }).to_double(),
+  )
+  m["lifetime 'a"] = Json::number(
+    count_matches(code, fn(c, p) {
+      if c[p] == '\'' && p + 1 < c.length() && is_lower_alpha(c[p + 1]) {
+        let e = p + 2
+        if (e >= c.length() || !is_word_char(c[e])) &&
+          !(e < c.length() && c[e] == '\'') {
+          return Some(e)
+        }
+      }
+      None
+    }).to_double(),
+  )
+  m[".clone()"] = Json::number(
+    count_matches(code, fn(c, p) { match_lit(c, p, ".clone()") }).to_double(),
+  )
+  m["to_string/to_owned/into"] = Json::number(
+    count_matches(code, fn(c, p) {
+      for s in [".to_string()", ".to_owned()", ".into()"] {
+        match match_lit(c, p, s) {
+          Some(e) => return Some(e)
+          None => ()
+        }
+      }
+      None
+    }).to_double(),
+  )
+  m["as casts"] = Json::number(
+    count_matches(code, fn(c, p) {
+      match match_word(c, p, "as") {
+        Some(e) if e < c.length() && c[e] == ' ' => {
+          for
+            ty in [
+              "i64", "i32", "u8", "u16", "u32", "u64", "usize", "f64", "isize",
+            ] {
+            match match_word(c, e + 1, ty) {
+              Some(e2) => return Some(e2)
+              None => ()
+            }
+          }
+          None
+        }
+        _ => None
+      }
+    }).to_double(),
+  )
+  m["Box::new"] = Json::number(
+    count_matches(code, fn(c, p) { match_lit(c, p, "Box::new") }).to_double(),
+  )
+  m["mut"] = Json::number(
+    count_matches(code, fn(c, p) { match_word(c, p, "mut") }).to_double(),
+  )
+  m["impl blocks"] = Json::number(
+    count_lines_matching(code, fn(l) {
+      let c = l.to_array()
+      match_word(c, 0, "impl") is Some(_)
+    }).to_double(),
+  )
+  m["use lines"] = Json::number(
+    count_lines_matching(code, fn(l) {
+      let c = l.to_array()
+      match_word(c, 0, "use") is Some(_)
+    }).to_double(),
+  )
+  m["closing-brace-only lines"] = Json::number(
+    count_lines_matching(code, is_closing_brace_only).to_double(),
+  )
+  m["vec!/Vec"] = Json::number(
+    count_matches(code, fn(c, p) {
+      if p > 0 && is_word_char(c[p - 1]) {
+        return None
+      }
+      match match_lit(c, p, "vec!") {
+        Some(e) => Some(e)
+        None => match_lit(c, p, "Vec<")
+      }
+    }).to_double(),
+  )
+  m
+}
+
+///|
+fn mbt_stats(text : String) -> Map[String, Json] {
+  let lines : Array[String] = []
+  for lv in text.split("\n") {
+    lines.push(lv.to_owned())
+  }
+  let nb : Array[String] = []
+  let mut com_count = 0
+  let code_lines_arr : Array[String] = []
+  for l in lines {
+    let t = l.trim().to_owned()
+    if t.length() > 0 {
+      nb.push(l)
+      if t.has_prefix("//") && !t.has_prefix("///|") {
+        com_count += 1
+      } else {
+        code_lines_arr.push(l)
+      }
+    }
+  }
+  let code = code_lines_arr.join("\n")
+  let no_indent = StringBuilder()
+  for idx = 0; idx < code_lines_arr.length(); idx = idx + 1 {
+    if idx > 0 {
+      no_indent.write_char('\n')
+    }
+    no_indent.write_string(code_lines_arr[idx].trim_start().to_owned())
+  }
+  let m : Map[String, Json] = Map([])
+  let code_n = nb.length() - com_count
+  m["nonblank_lines"] = Json::number(nb.length().to_double())
+  m["comment_lines"] = Json::number(com_count.to_double())
+  m["code_lines"] = Json::number(code_n.to_double())
+  m["chars_code"] = Json::number(code.length().to_double())
+  m["approx_tokens_code"] = Json::number(
+    round_half_even(code.length().to_double() / 4.0).to_double(),
+  )
+  m["chars_code_no_indent"] = Json::number(
+    no_indent.to_string().length().to_double(),
+  )
+  m["///| markers"] = Json::number(
+    count_lines_matching(code, fn(l) { l.has_prefix("///|") }).to_double(),
+  )
+  m["raise"] = Json::number(
+    count_matches(code, fn(c, p) { match_word(c, p, "raise") }).to_double(),
+  )
+  m["catch/try"] = Json::number(
+    count_matches(code, fn(c, p) {
+      match match_word(c, p, "catch") {
+        Some(e) => Some(e)
+        None => match_word(c, p, "try")
+      }
+    }).to_double(),
+  )
+  m["self : T params"] = Json::number(
+    count_matches(code, fn(c, p) { match_lit(c, p, "self : ") }).to_double(),
+  )
+  m["type conversions .to_int/.to_int64/.to_double/.."] = Json::number(
+    count_matches(code, fn(c, p) {
+      for
+        s in [
+          ".to_int64()", ".to_int()", ".to_double()", ".to_byte()", ".to_uint()",
+        ] {
+        match match_lit(c, p, s) {
+          Some(e) => return Some(e)
+          None => ()
+        }
+      }
+      match match_lit(c, p, ".reinterpret_as_") {
+        Some(j0) => {
+          let mut j = j0
+          let wstart = j
+          while j < c.length() && is_word_char(c[j]) {
+            j += 1
+          }
+          if j > wstart && match_lit(c, j, "()") is Some(e) {
+            return Some(e)
+          }
+          None
+        }
+        None => None
+      }
+    }).to_double(),
+  )
+  m[".to_owned()"] = Json::number(
+    count_matches(code, fn(c, p) { match_lit(c, p, ".to_owned()") }).to_double(),
+  )
+  m["mut"] = Json::number(
+    count_matches(code, fn(c, p) { match_word(c, p, "mut") }).to_double(),
+  )
+  m["pub/pub(all)/priv"] = Json::number(
+    count_lines_matching(code, fn(l) {
+      l.has_prefix("pub") || l.has_prefix("priv")
+    }).to_double(),
+  )
+  m["closing-brace-only lines"] = Json::number(
+    count_lines_matching(code, is_closing_brace_only).to_double(),
+  )
+  m["multi-line signature lines"] = Json::number(
+    count_multiline_sig_blocks(code).to_double(),
+  )
+  m["labelled args ~ / ?"] = Json::number(
+    count_matches(code, fn(c, p) {
+      if is_word_char(c[p]) {
+        for s in ["~ :", "? :", "~,", "~)"] {
+          match match_lit(c, p + 1, s) {
+            Some(e) => return Some(e)
+            None => ()
+          }
+        }
+      }
+      None
+    }).to_double(),
+  )
+  m
+}
+
+///|
+fn j_int(m : Map[String, Json], k : String) -> Int32 {
+  match m.get(k) {
+    Some(Number(n, ..)) => n.to_int()
+    _ => 0
+  }
+}
+
+///|
+fn pad_right(s : String, width : Int32) -> String {
+  let out = StringBuilder()
+  out.write_string(s)
+  for _i = s.length(); _i < width; _i = _i + 1 {
+    out.write_char(' ')
+  }
+  out.to_string()
+}
+
+///|
+fn pad_left(s : String, width : Int32) -> String {
+  let out = StringBuilder()
+  for _i = s.length(); _i < width; _i = _i + 1 {
+    out.write_char(' ')
+  }
+  out.write_string(s)
+  out.to_string()
+}
+
+///|
+async fn resolve_trial(runs_opt : String?, trial : String) -> String {
+  match runs_opt {
+    Some(r) => {
+      let w = "\{r}/\{trial}/work"
+      if @fs.exists(w) {
+        w
+      } else {
+        "\{r}/\{trial}"
+      }
+    }
+    None => {
+      let live = expand_home("~/minisql-bench-runs/\{trial}/work")
+      if @fs.exists(live) {
+        live
+      } else {
+        "implementations/\{trial}"
+      }
+    }
+  }
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let mut runs_opt : String? = None
+  let mut out_path = "analysis/code_shape.json"
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--runs" | "--runs-dir" =>
+        if i + 1 < args.length() {
+          runs_opt = Some(expand_home(args[i + 1]))
+          i += 1
+        }
+      "--out" =>
+        if i + 1 < args.length() {
+          out_path = args[i + 1]
+          i += 1
+        }
+      "-h" | "--help" => {
+        println(
+          "Usage: moon run analysis/scripts/code_shape.mbtx -- [--runs DIR] [--out FILE]",
+        )
+        return
+      }
+      _ => ()
+    }
+    i += 1
+  }
+
+  let r_root = resolve_trial(runs_opt, "rust-t1")
+  let m_root = resolve_trial(runs_opt, "moonbit-t1")
+  let pairs : Array[(String, Array[String], Array[String])] = [
+    ("lexer", ["src/lexer.rs"], ["db/lexer.mbt"]),
+    ("file_reader", ["src/file.rs"], ["db/fileread.mbt"]),
+    ("file_writer", ["src/write.rs"], ["db/filewrite.mbt"]),
+    ("value+ops", ["src/value.rs"], ["db/value.mbt", "db/ops.mbt"]),
+    ("parser", ["src/parser.rs"], ["db/parser.mbt"]),
+    ("datetime", ["src/datetime.rs"], ["db/datetime.mbt"]),
+    ("window", ["src/window.rs"], ["db/window.mbt"]),
+    ("printf", ["src/printf.rs"], ["db/printf.mbt"]),
+  ]
+
+  let res : Map[String, Json] = Map([])
+  for pair in pairs {
+    let (comp, rps, mps) = pair
+    let r_buf = StringBuilder()
+    for p in rps {
+      r_buf.write_string(@fs.read_text("\{r_root}/\{p}"))
+    }
+    let m_buf = StringBuilder()
+    for p in mps {
+      m_buf.write_string(@fs.read_text("\{m_root}/\{p}"))
+    }
+    let r = rust_stats(r_buf.to_string())
+    let m = mbt_stats(m_buf.to_string())
+    let rl = round2(
+      j_int(m, "code_lines").to_double() / j_int(r, "code_lines").to_double(),
+    )
+    let rt = round2(
+      j_int(m, "approx_tokens_code").to_double() /
+      j_int(r, "approx_tokens_code").to_double(),
+    )
+    let entry : Map[String, Json] = Map([])
+    entry["rust"] = Json::object(r)
+    entry["moonbit"] = Json::object(m)
+    entry["ratio_code_lines"] = Json::number(rl)
+    entry["ratio_tokens"] = Json::number(rt)
+    res[comp] = Json::object(entry)
+    println(
+      "\{pad_right(comp, 12)} rust \{pad_left(j_int(r, "code_lines").to_string(), 5)} lines \{pad_left(j_int(r, "approx_tokens_code").to_string(), 6)} tok | moonbit \{pad_left(j_int(m, "code_lines").to_string(), 5)} lines \{pad_left(j_int(m, "approx_tokens_code").to_string(), 6)} tok | ratio lines \{rl} tok \{rt}",
+    )
+  }
+  @fs.write_text(
+    out_path,
+    Json::object(res).stringify(indent=1),
+    create_mode=CreateOrTruncate,
+  )
+  let rust_keys = [
+    "try_?", "Ok(/Err(/Some(", "Result<", "& borrow/ref", "lifetime 'a", ".clone()",
+    "to_string/to_owned/into", "as casts", "Box::new", "mut", "impl blocks", "use lines",
+    "closing-brace-only lines", "vec!/Vec",
+  ]
+  let mbt_keys = [
+    "///| markers", "raise", "catch/try", "self : T params", "type conversions .to_int/.to_int64/.to_double/..",
+    ".to_owned()", "mut", "pub/pub(all)/priv", "closing-brace-only lines", "multi-line signature lines",
+    "labelled args ~ / ?",
+  ]
+  fn fmt_subset(m : Map[String, Json], keys : Array[String]) -> String {
+    let parts : Array[String] = []
+    for k in keys {
+      parts.push("'\{k}': \{j_int(m, k)}")
+    }
+    "{" + parts.join(", ") + "}"
+  }
+  for comp in ["file_reader", "value+ops", "lexer"] {
+    match res.get(comp) {
+      Some(Object(entry)) => {
+        match entry.get("rust") {
+          Some(Object(rm)) =>
+            println("\{comp} RUST \{fmt_subset(rm, rust_keys)}")
+          _ => ()
+        }
+        match entry.get("moonbit") {
+          Some(Object(mm)) =>
+            println("\{comp} MBT  \{fmt_subset(mm, mbt_keys)}")
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+}
